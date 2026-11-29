@@ -1,8 +1,13 @@
 #version 450
+#extension GL_EXT_scalar_block_layout : require
+
+#include "./shared.h"
 
 // Switch 2 guest video YUV->RGB fragment shader 0x23065F62 (Hyrule Warriors: Age of Imprisonment).
 // Baseline 1:1 plus CUSTOM: the target is now RGBA16F, so the sRGB decode the RGBA8 chain applied on the
-// first read of this gamma-encoded frame is applied here instead.
+// first read of this gamma-encoded frame is applied here instead. With HDR Videos on, the gamma frame is inverse
+// tonemapped (renodx::draw::UpscaleVideoPass) so its paper white is ui_nits and its peak is Peak Brightness; the UI
+// shader that composites it onto the window scales by ui_nits / 80.
 
 layout(set = 0, binding = 1) uniform sampler2D fs_tex2_20;
 layout(set = 0, binding = 2) uniform sampler2D fs_tex2_28;
@@ -28,8 +33,16 @@ void main()
     float b = fma(cb, 2.017, luma);
     vec3 rgb = vec3(r, g, b) * tint.xyz;
 
-    // ---- CUSTOM: sRGB decode (RGBA8 clamps to [0,1] before the hardware decode) ---------------------------------
-    rgb = clamp(rgb, 0.0, 1.0);
-    rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
+    // ---- CUSTOM: HDR Videos / sRGB decode (RGBA8 clamps to [0,1] before the hardware decode) ---------------------
+    vec3 rgb_gamma = clamp(rgb, 0.0, 1.0);
+    if (RENODX_HDR_VIDEOS != 0.0) {
+        renodx::draw::Config config = renodx::draw::BuildConfig();
+        config.peak_white_nits = RENODX_PEAK_NITS;
+        config.diffuse_white_nits = RENODX_UI_NITS;
+        config.gamma_correction = renodx::draw::ENCODING_NONE;
+        rgb = renodx::color::srgb::DecodeSafe(renodx::draw::UpscaleVideoPass(rgb_gamma, config));
+    } else {
+        rgb = mix(rgb_gamma / 12.92, pow((rgb_gamma + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb_gamma, vec3(0.04045)));
+    }
     frag_color0 = vec4(rgb, tint.w);
 }

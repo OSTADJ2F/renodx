@@ -38,6 +38,7 @@ namespace {
 constexpr uint32_t TONEMAP_PIXEL_SHADER = 0xAEC40BDD;
 constexpr uint32_t LICHII_HDR_CONVERT_PIXEL_SHADER = 0xA52F37F1;
 constexpr uint32_t SCENE_UPSCALE_PIXEL_SHADER = 0x8F2BA17C;
+constexpr uint32_t VIDEO_PIXEL_SHADER = 0x23065F62;
 
 ShaderInjectData shader_injection = {};
 
@@ -166,6 +167,16 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FxHDRVideos",
+        .binding = &shader_injection.hdr_videos,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "HDR Videos",
+        .section = "Video",
+        .tooltip = "Expands the game's videos (title screen, cutscenes) to HDR.",
+        .labels = {"Off", "On"},
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Reset All",
         .section = "Options",
@@ -291,7 +302,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD reason, [[maybe_unused]] LPVOID re
       // so the shaders also apply under the DevKit, which turns compile-time replacement off.
       // Injected constants at space 1 / slot 4; the native shaders only use set 0.
       for (auto& [hash, shader] : custom_shaders) {
-        if (shader.on_replace == nullptr && hash != TONEMAP_PIXEL_SHADER) continue;
+        if (shader.on_replace == nullptr && hash != TONEMAP_PIXEL_SHADER && hash != VIDEO_PIXEL_SHADER) continue;
         shader.views.push_back({
             .type = reshade::api::descriptor_type::constant_buffer,
             .slot = 4u,

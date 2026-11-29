@@ -14,16 +14,19 @@ struct ShaderInjectData {
   float hue_strength;
   float chroma_strength;
   float hue_clip;
+  float hdr_videos;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(ShaderInjectData) == 7u * sizeof(float));
+static_assert(sizeof(ShaderInjectData) == 8u * sizeof(float));
 #else
 #ifdef RENODX_HW_PROBE
 // Standalone probe build: injected values hardcoded to the addon defaults.
 #define RENODX_TONE_MAP_TYPE RENODX_TONE_MAP_TYPE_PSYCHOV35
 #define RENODX_PEAK_NITS 1000.f
 #define RENODX_GAME_NITS 203.f
+#define RENODX_UI_NITS 203.f
+#define RENODX_HDR_VIDEOS 1.f
 #define RENODX_HUE_STRENGTH 100.f
 #define RENODX_CHROMA_STRENGTH 100.f
 #ifndef RENODX_HUE_CLIP
@@ -41,6 +44,8 @@ layout(set = 1, binding = 4, scalar) uniform HyruleWarriorsShaderConstants {
 #define RENODX_HUE_STRENGTH shader_injection.hue_strength
 #define RENODX_CHROMA_STRENGTH shader_injection.chroma_strength
 #define RENODX_HUE_CLIP shader_injection.hue_clip
+#define RENODX_UI_NITS shader_injection.ui_nits
+#define RENODX_HDR_VIDEOS shader_injection.hdr_videos
 #endif
 #include "../../shaders/renodx.hlsl"
 #endif
