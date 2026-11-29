@@ -58,6 +58,7 @@ bool IsWindowRenderTarget(reshade::api::command_list* cmd_list) {
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xAEC40BDD),                                       // Tonemap + 32^3 LUT -> R11G11B10F
+    CustomShaderEntry(0x23065F62),                                       // Video YUV->RGB: sRGB decode (target is RGBA16F)
     CustomShaderEntry(0x54882766),                                       // FSR1 EASU: PQ-encode inputs, dering clamp (tools/patch_easu.py)
     CustomShaderEntry(0xB0A972B4),                                       // FSR1 RCAS: decode PQ from EASU on store
     CustomShaderEntryCallback(0x8F2BA17C, &IsWindowRenderTarget),        // 1080p image -> display image upscale (game_nits, peak limit)
