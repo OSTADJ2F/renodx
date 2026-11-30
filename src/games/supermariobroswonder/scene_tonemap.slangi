@@ -1,0 +1,107 @@
+#ifndef RENODX_SUPERMARIOBROSWONDER_SCENE_TONEMAP_SLANGI
+#define RENODX_SUPERMARIOBROSWONDER_SCENE_TONEMAP_SLANGI
+
+#include "./shared.h"
+#include "./display_output.slangi"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+
+// Vanilla neutral curve (probe fit): 0.18 -> 0.2425, SDR white (1.0) at x = 1.5, asymptote 1.185. PsychoV35 is fitted
+// to it (RMS 0.051 stops over 0.005-1.5); above the vanilla clip PsychoV35 keeps going to the peak.
+static const float WONDER_VANILLA_MIDGRAY_IN = 0.18f;
+static const float WONDER_VANILLA_MIDGRAY_OUT = 0.2425f;
+static const float WONDER_VANILLA_CONE = 1.0442f;
+static const float WONDER_VANILLA_COMPRESSION = 3.9039f;
+
+// Hue clip emulation: the vanilla curve is per channel, so it bends saturated bright colours toward yellow/white. This moves
+// the scene's channel range onto the reference's (vanilla per-channel result) min/range ordering and restores luminance,
+// so PsychoV35 sees that bend. Strength 0-1.
+float3 ApplyHueClip(float3 untonemapped, float3 reference) {
+  float strength = saturate(RENODX_HUE_CLIP);
+  if (strength <= 0.f) return untonemapped;
+  float3 magnitude = abs(untonemapped);
+  float reference_min = renodx::math::Min(reference);
+  float reference_range = renodx::math::Max(reference) - reference_min;
+  bool neutral = reference_range == 0.f;
+  float3 transferred = renodx::math::Rescale(
+      reference - reference_min, 0.f, renodx::math::Select(neutral, 1.f, reference_range),
+      renodx::math::Min(magnitude), renodx::math::Max(magnitude));
+  transferred = renodx::math::CopySign(transferred, untonemapped);
+  transferred = renodx::math::Select(neutral, untonemapped, transferred);
+  float3 bent = lerp(untonemapped, transferred, strength);
+  float original_y = renodx::color::y::from::BT709(untonemapped);
+  float bent_y = renodx::color::y::from::BT709(bent);
+  if (original_y > 0.f && bent_y > 0.f) return bent * (original_y / bent_y);
+  return untonemapped;
+}
+
+// Peak (relative to game brightness) the tonemap works to. With gamma correction on, the display upscale applies the
+// correction after the tonemap, so the peak is pre-compensated to land on Peak Brightness afterwards.
+float TonemapPeakRatio() {
+  float peak_ratio = max(RENODX_PEAK_NITS, RENODX_GAME_NITS) / RENODX_GAME_NITS;
+  if (RENODX_GAMMA_CORRECTION != 0.f) {
+    peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, RENODX_GAMMA_CORRECTION == 1.f ? 2.2f : 2.4f);
+  }
+  return peak_ratio;
+}
+
+// scene: sanitized pre-tonemap colour (scene + bloom), linear BT.709, 1.0 ~ vanilla grey-curve input.
+// vanilla: the game's curve result for the same colour, clamped to [0, 1] (vanilla's RGBA8 window clipped above 1).
+// Lightness comes from PsychoV35; hue and chroma (relative to lightness) from the vanilla result in Oklab, handing
+// over to PsychoV35's own colour as the vanilla result nears clipping. Output is relative to game brightness.
+float3 ApplyPsychoV35Unlimited(float3 scene, float3 vanilla) {
+  float peak_ratio = TonemapPeakRatio();
+  float3 mapped = renodx::tonemap::psychov::psychotm_test35(
+      scene,
+      peak_ratio,
+      1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 100.f, 1.f, 1.f, 0,
+      WONDER_VANILLA_CONE,
+      float3(WONDER_VANILLA_MIDGRAY_IN, WONDER_VANILLA_MIDGRAY_IN, WONDER_VANILLA_MIDGRAY_IN),
+      float3(WONDER_VANILLA_MIDGRAY_OUT, WONDER_VANILLA_MIDGRAY_OUT, WONDER_VANILLA_MIDGRAY_OUT),
+      1.f, 1, 1.f, WONDER_VANILLA_COMPRESSION);
+
+  float3 psycho_lab = renodx::color::oklab::from::BT709(mapped);
+  if (!(psycho_lab.x > 1e-6f)) return vanilla;
+  float3 vanilla_lab = renodx::color::oklab::from::BT709(vanilla);
+
+  float lightness = psycho_lab.x;
+
+  float vanilla_chroma = length(vanilla_lab.yz);
+  if (!(vanilla_lab.x > 1e-6f) || !(vanilla_chroma > 1e-6f)) {
+    return renodx::color::bt709::from::OkLab(float3(lightness, psycho_lab.yz));
+  }
+
+  float handoff = smoothstep(0.85f, 0.98f, max(vanilla.x, max(vanilla.y, vanilla.z)));
+  float hue_strength = saturate(RENODX_HUE_STRENGTH * 0.01f) * (1.f - handoff);
+  float chroma_strength = saturate(RENODX_CHROMA_STRENGTH * 0.01f) * (1.f - handoff);
+
+  float2 vanilla_dir = vanilla_lab.yz / vanilla_chroma;
+  float psycho_chroma = length(psycho_lab.yz);
+  float2 hue_dir = psycho_chroma > 1e-6f ? lerp(psycho_lab.yz / psycho_chroma, vanilla_dir, hue_strength) : vanilla_dir;
+  float hue_len = length(hue_dir);
+  hue_dir = hue_len > 1e-4f ? hue_dir / hue_len : vanilla_dir;
+
+  // Vanilla chroma per unit lightness, applied to PsychoV35's lightness.
+  float chroma = lerp(psycho_chroma, (vanilla_chroma / vanilla_lab.x) * lightness, chroma_strength);
+  return renodx::color::bt709::from::OkLab(float3(lightness, hue_dir * chroma));
+}
+
+// Non-finite results fall back to the vanilla curve.
+float3 ApplyPsychoV35(float3 scene, float3 vanilla) {
+  float3 result = ApplyPsychoV35Unlimited(scene, vanilla);
+  if (any(isnan(result)) || any(isinf(result)) || any(isnan(scene)) || any(isinf(scene))) return vanilla;
+  return result;
+}
+
+// Limits a colour to [0, peak] per channel by keeping luminance (clamped to the peak) and desaturating toward it by the
+// smallest amount that fits every channel. Oklab hue/chroma can push single channels above the peak even though
+// PsychoV35 bounds lightness.
+float3 LimitToPeak(float3 color, float peak) {
+  float luminance = clamp(dot(color, float3(0.2126f, 0.7152f, 0.0722f)), 0.f, peak);
+  float3 delta = color - luminance;
+  float3 room = float3(delta.x > 0.f ? peak - luminance : -luminance, delta.y > 0.f ? peak - luminance : -luminance, delta.z > 0.f ? peak - luminance : -luminance);
+  float3 limit = float3(delta.x != 0.f ? room.x / delta.x : 1.f, delta.y != 0.f ? room.y / delta.y : 1.f, delta.z != 0.f ? room.z / delta.z : 1.f);
+  float t = saturate(min(limit.x, min(limit.y, limit.z)));
+  return luminance + t * delta;
+}
+
+#endif

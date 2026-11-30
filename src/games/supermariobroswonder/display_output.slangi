@@ -1,0 +1,15 @@
+#ifndef RENODX_SUPERMARIOBROSWONDER_DISPLAY_OUTPUT_SLANGI
+#define RENODX_SUPERMARIOBROSWONDER_DISPLAY_OUTPUT_SLANGI
+
+#include "./shared.h"
+
+// Lichii FP16 scRGB window: 80 nits per 1.0. Converts a display-referred (SDR-relative) colour to window values at the
+// given brightness, applying the gamma correction (2.2/2.4 instead of the piecewise sRGB the game encodes with).
+float3 WonderWindowOutput(float3 color, float nits) {
+  if (RENODX_GAMMA_CORRECTION != 0.f) {
+    color = renodx::color::correct::GammaSafe(color, false, RENODX_GAMMA_CORRECTION == 1.f ? 2.2f : 2.4f);
+  }
+  return color * (nits / 80.f);
+}
+
+#endif
