@@ -1,0 +1,921 @@
+/*
+ * Copyright (C) 2024 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#define ImTextureID ImU64
+
+#define DEBUG_LEVEL_0
+
+#include <deps/imgui/imgui.h>
+#include <include/reshade.hpp>
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <embed/shaders.h>
+
+#include "../../mods/shader.hpp"
+#include "../../mods/swapchain.hpp"
+#include "../../utils/data.hpp"
+#include "../../utils/platform.hpp"
+#include "../../utils/render.hpp"
+#include "../../utils/resource.hpp"
+#include "../../utils/settings.hpp"
+#include "../../utils/swapchain.hpp"
+#include "./exe_patches.hpp"
+#include "./shared.h"
+#include "./ui.hpp"
+
+namespace {
+
+namespace ui = deadrising_ui;
+namespace settings_ui = renodx::utils::settings;
+
+renodx::mods::shader::CustomShaders custom_shaders = {
+    CustomShaderEntry(0x2A7B54B6),  // XfFilter levels
+    CustomShaderEntry(0x70C710BF),  // DOF downsample (BGRA8, HDR-safe encode)
+    CustomShaderEntry(0x4481B275),  // DOF composite (decode)
+    CustomShaderEntry(0x7022789E),  // Poisson DOF (decode)
+    CustomShaderEntry(0x738B7C7D),  // HSV shift filter (HDR-safe)
+    CustomShaderEntry(0x10960CAC),  // XfSystem PS_Gamma (no HDR clip)
+    CustomShaderEntry(0x14E0E517),  // XfSystem PS_GammaBL (no HDR clip)
+    CustomShaderEntry(0xC18FCF34),  // XfEnvmap PS_Blend (RGBI-correct blend)
+    CustomShaderEntry(0xFF13C7C4),  // XfGridEnvLight PS_ScalingDown (4-tap box)
+    CustomShaderEntry(0xD9EADD42),  // XfWater OceanPS (RGBI floor)
+    CustomShaderEntry(0x2100D21C),  // XfWater OceanRefractPS (RGBI floor, HDR scattering)
+    CustomShaderEntry(0x280B2176),  // XfWater OceanBackFacePS (HDR scattering)
+    CustomShaderEntry(0xC968475B),  // XfWater UnderWaterPS (HDR scattering)
+    CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
+#include "./shadow_receiver_shaders.h"
+    // CustomSwapchainShader(0x00000000),
+    // BypassShaderEntry(0x00000000),
+    // __ALL_CUSTOM_SHADERS
+};
+
+ShaderInjectData shader_injection;
+
+float force_anisotropy = 1.f;
+float shadow_resolution = 1.f;
+float dynamic_quality = 1.f;
+float lens_flares = 0.f;
+float texture_sharpness = 1.f;
+float msaa_resolve = 1.f;
+
+// Section titles, in panel order.
+constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
+constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
+constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
+constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
+constexpr const char* ABOUT_SECTION = "About";
+
+constexpr std::array<const char*, 5> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, IMAGE_QUALITY_SECTION, ABOUT_SECTION};
+constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
+
+// Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
+// section is drawn: the first call seeds ImGui's state storage, later calls write changes back.
+void SyncSectionStates(const char* current_setting_label) {
+  static std::array<int, SECTIONS.size()> last_open = {};
+  static bool seeded = false;
+
+  // The section tree nodes are hashed outside the setting's PushID scope.
+  ImGui::PopID();
+  ImGuiStorage* storage = ImGui::GetStateStorage();
+  for (size_t i = 0; i < SECTIONS.size(); i++) {
+    const ImGuiID id = ImGui::GetID(SECTIONS[i]);
+    if (!seeded) {
+      int open = 0;
+      reshade::get_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
+      storage->SetInt(id, open);
+      last_open[i] = open;
+    } else {
+      const int open = storage->GetInt(id, 0) != 0 ? 1 : 0;
+      if (open != last_open[i]) {
+        last_open[i] = open;
+        reshade::set_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
+      }
+    }
+  }
+  seeded = true;
+  ImGui::PushID(std::format("##Key{}", current_setting_label).c_str());
+}
+
+settings_ui::Setting* SectionHeader(const char* section, const char* caption) {
+  return new settings_ui::Setting{
+      .value_type = settings_ui::SettingValueType::CUSTOM,
+      .label = std::format("##{} header", section),
+      .section = section,
+      .tint = ui::TINT_SECTION,
+      .on_draw = [caption]() { return ui::DrawCaption(caption); },
+  };
+}
+
+settings_ui::Settings settings = {
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::TEXT,
+        .label = "RenoDX for Dead Rising Made By Ostad Gaming",
+        .tint = ui::TINT_TITLE,
+        .is_sticky = true,
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "Ko-fi",
+        .on_draw = []() {
+          SyncSectionStates("Ko-fi");
+          constexpr ImU32 kofi_red = IM_COL32(255, 94, 91, 255);
+          constexpr ImU32 kofi_red_hover = IM_COL32(255, 120, 117, 255);
+          constexpr ImU32 kofi_white = IM_COL32_WHITE;
+          constexpr const char* kofi_text = "Buy Ostad a coffee";
+
+          const float height = ImGui::GetFrameHeight() * 1.4f;
+          const bool clicked = ImGui::InvisibleButton("##kofi", ImVec2(ImGui::GetContentRegionAvail().x, height));
+          const bool hovered = ImGui::IsItemHovered();
+          if (hovered) {
+            ImGui::SetTooltip("Opens ko-fi.com/ostadgaming");
+          }
+
+          const ImVec2 min = ImGui::GetItemRectMin();
+          const ImVec2 max = ImGui::GetItemRectMax();
+          ImDrawList* draw_list = ImGui::GetWindowDrawList();
+          draw_list->AddRectFilled(min, max, hovered ? kofi_red_hover : kofi_red, height * 0.5f);
+
+          // Logo: white cup with a ring handle on the right and a red heart inside the cup.
+          const float logo_size = height * 0.5f;
+          const float logo_gap = logo_size * 0.5f;
+          const ImVec2 text_size = ImGui::CalcTextSize(kofi_text);
+          const float content_width = logo_size + logo_gap + text_size.x;
+          const float logo_x = min.x + ((max.x - min.x) - content_width) * 0.5f;
+          const float center_y = (min.y + max.y) * 0.5f;
+
+          const float cup_right = logo_x + logo_size * 0.75f;
+          draw_list->AddRectFilled({logo_x, center_y - logo_size * 0.4f}, {cup_right, center_y + logo_size * 0.4f}, kofi_white,
+                                   logo_size * 0.12f);
+          draw_list->AddCircle({cup_right, center_y}, logo_size * 0.22f, kofi_white, 16, logo_size * 0.1f);
+          const float heart_x = logo_x + logo_size * 0.375f;
+          const float heart_y = center_y + logo_size * 0.02f;
+          draw_list->AddCircleFilled({heart_x - logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddCircleFilled({heart_x + logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddTriangleFilled({heart_x - logo_size * 0.18f, heart_y - logo_size * 0.01f},
+                                       {heart_x + logo_size * 0.18f, heart_y - logo_size * 0.01f}, {heart_x, heart_y + logo_size * 0.18f},
+                                       kofi_red);
+
+          const ImVec2 text_pos = {logo_x + logo_size + logo_gap, center_y - text_size.y * 0.5f};
+          draw_list->AddText(text_pos, kofi_white, kofi_text);
+
+          if (clicked) {
+            renodx::utils::platform::LaunchURL("https://ko-fi.com/ostadgaming");
+          }
+          return false;
+        },
+        .is_sticky = true,
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Reset All",
+        .tooltip = "Restores every setting in this panel to its default value.",
+        .tint = ui::TINT_RESET,
+        .on_change = []() { settings_ui::ResetSettings(); },
+    },
+
+    // Tone Mapping
+    SectionHeader(TONE_MAPPING_SECTION, "Display range and brightness."),
+    new settings_ui::Setting{
+        .key = "ToneMapType",
+        .binding = &shader_injection.tone_map_type,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 3.f,
+        .can_reset = true,
+        .label = "Tone Mapper",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Sets the tone mapper type. Vanilla keeps the game's own tone mapping; the Gamma setting still applies.",
+        .labels = {"Vanilla", "None", "RenoDRT", "C Infinity"},
+        .parse = [](float value) {
+          constexpr float SHADER_VALUES[] = {0.f, 1.f, 3.f, 4.f};  // RenoDRT stays 3; C Infinity is 4
+          return SHADER_VALUES[static_cast<int>(value)];
+        },
+    },
+    new settings_ui::Setting{
+        .key = "RenoDRTCurve",
+        .binding = &shader_injection.custom_renodrt_method,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Curve",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Shape of the highlight roll-off. Neutwo is closest to the original look; Reinhard is softer; "
+                   "Hermite keeps highlights bright then flattens them; Daniele adds filmic contrast.",
+        .labels = {"Neutwo", "Reinhard", "Hermite", "Daniele"},
+        .parse = [](float value) {
+          constexpr float SHADER_VALUES[] = {3.f, 1.f, 2.f, 0.f};  // Neutwo, Reinhard, Hermite spline, Daniele
+          return SHADER_VALUES[static_cast<int>(value)];
+        },
+        .is_visible = []() { return shader_injection.tone_map_type == 3.f; },
+    },
+    new settings_ui::Setting{
+        .key = "CInfinityScaling",
+        .binding = &shader_injection.custom_cinf_scaling,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Scaling",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Max Channel keeps hue and saturation and never exceeds peak brightness.\n"
+                   "Luminance is similar, but saturated highlights can exceed peak brightness.\n"
+                   "Per Channel desaturates highlights toward white, like the original clip.\n"
+                   "Applies to RenoDRT and C Infinity.",
+        .labels = {"Max Channel", "Luminance", "Per Channel"},
+        .is_visible = []() { return shader_injection.tone_map_type == 3.f || shader_injection.tone_map_type == 4.f; },
+    },
+    new settings_ui::Setting{
+        .key = "RenoDRTWhiteClip",
+        .binding = &shader_injection.custom_renodrt_white_clip,
+        .default_value = 100.f,
+        .can_reset = true,
+        .label = "White Clip",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Input brightness, in multiples of Game Brightness, that reaches peak.",
+        .min = 1.f,
+        .max = 100.f,
+        .is_visible = []() {
+          // Curve is Reinhard (1) or Neutwo (3) in shader values.
+          return shader_injection.tone_map_type == 3.f
+                 && (shader_injection.custom_renodrt_method == 1.f || shader_injection.custom_renodrt_method == 3.f);
+        },
+    },
+    new settings_ui::Setting{
+        .key = "CInfinityAnchor",
+        .binding = &shader_injection.custom_cinf_anchor,
+        .default_value = 100.f,
+        .can_reset = true,
+        .label = "Rolloff Start",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Brightness, relative to Game Brightness, where highlight compression begins.\n"
+                   "Lower keeps more detail in bright areas; higher keeps midtones and the original look.",
+        .min = 10.f,
+        .max = 100.f,
+        .format = "%.0f%%",
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return shader_injection.tone_map_type == 4.f; },
+    },
+    new settings_ui::Setting{
+        .key = "ToneMapPeakNits",
+        .binding = &shader_injection.peak_white_nits,
+        .default_value = 1000.f,
+        .can_reset = true,
+        .label = "Peak Brightness",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Sets the value of peak white in nits.",
+        .min = 48.f,
+        .max = 4000.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+    },
+    new settings_ui::Setting{
+        .key = "ToneMapGameNits",
+        .binding = &shader_injection.diffuse_white_nits,
+        .default_value = 203.f,
+        .label = "Game Brightness",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Sets the value of 100% white in nits.",
+        .min = 48.f,
+        .max = 500.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+    },
+    new settings_ui::Setting{
+        .key = "ToneMapUINits",
+        .binding = &shader_injection.graphics_white_nits,
+        .default_value = 203.f,
+        .label = "UI Brightness",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Sets the brightness of UI and HUD elements in nits.",
+        .min = 48.f,
+        .max = 500.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+    },
+    new settings_ui::Setting{
+        .key = "GammaMode",
+        .binding = &shader_injection.custom_gamma_mode,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Gamma",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "Xbox 360 applies the console's darker display gamma (about 2.5 vs 2.2) with deeper near-black.",
+        .labels = {"PC", "Xbox 360"},
+    },
+
+    // Color Grading
+    SectionHeader(COLOR_GRADING_SECTION, "Exposure, contrast and color."),
+    new settings_ui::Setting{
+        .key = "ColorGradeExposure",
+        .binding = &shader_injection.tone_map_exposure,
+        .default_value = 1.f,
+        .label = "Exposure",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Scales overall scene brightness.",
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeHighlights",
+        .binding = &shader_injection.tone_map_highlights,
+        .default_value = 50.f,
+        .label = "Highlights",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Adjusts the brightness of highlights.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeShadows",
+        .binding = &shader_injection.tone_map_shadows,
+        .default_value = 50.f,
+        .label = "Shadows",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Adjusts the brightness of shadows.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeContrast",
+        .binding = &shader_injection.tone_map_contrast,
+        .default_value = 50.f,
+        .label = "Contrast",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Adjusts the separation between dark and bright areas.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeSaturation",
+        .binding = &shader_injection.tone_map_saturation,
+        .default_value = 50.f,
+        .label = "Saturation",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Adjusts overall color intensity.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeHighlightSaturation",
+        .binding = &shader_injection.tone_map_highlight_saturation,
+        .default_value = 50.f,
+        .label = "Highlight Saturation",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Adds or removes highlight color.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeBlowout",
+        .binding = &shader_injection.tone_map_blowout,
+        .default_value = 0.f,
+        .label = "Blowout",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Controls highlight desaturation due to overexposure.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new settings_ui::Setting{
+        .key = "ColorGradeFlare",
+        .binding = &shader_injection.tone_map_flare,
+        .default_value = 0.f,
+        .label = "Flare",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Flare/Glare Compensation.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+
+    // Display Output
+    SectionHeader(DISPLAY_OUTPUT_SECTION, "Output color space."),
+    new settings_ui::Setting{
+        .key = "SwapChainCustomColorSpace",
+        .binding = &shader_injection.swap_chain_custom_color_space,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Custom Color Space",
+        .section = DISPLAY_OUTPUT_SECTION,
+        .tooltip = "Selects output color space"
+                   "\nOff for no conversion (BT.709 D65)."
+                   "\nJPN Modern for BT.709 D93."
+                   "\nUS CRT for BT.601 (NTSC-U)."
+                   "\nJPN CRT for BT.601 ARIB-TR-B9 D93 (NTSC-J)."
+                   "\nDefault: Off",
+        .labels = {
+            "Off",
+            "JPN Modern",
+            "US CRT",
+            "JPN CRT",
+        },
+    },
+
+    // Image Quality
+    SectionHeader(IMAGE_QUALITY_SECTION, "Filtering and anti-aliasing."),
+    new settings_ui::Setting{
+        .key = "ForceAnisotropy",
+        .binding = &force_anisotropy,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Anisotropic Filtering",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Forces 16x anisotropic filtering on the game's wrapping material samplers. "
+                   "Applies after a game restart (samplers are created at load)."
+                   "\nDefault: 16x",
+        .labels = {"Game (3x)", "16x"},
+    },
+    new settings_ui::Setting{
+        .key = "TextureSharpness",
+        .binding = &texture_sharpness,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Texture Sharpness",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Mip LOD bias on the game's wrapping material samplers: negative values keep textures sharper at a distance "
+                   "(Sharp -0.5, Sharper -1.0), at the cost of some shimmer. "
+                   "Applies after a game restart (samplers are created at load)."
+                   "\nDefault: Sharp",
+        .labels = {"Game", "Sharp", "Sharper"},
+    },
+    new settings_ui::Setting{
+        .key = "ShadowResolution",
+        .binding = &shadow_resolution,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shadow Resolution",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Size of each of the three shadow map cascades. Game keeps the size of the in-game Shadow Quality option; "
+                   "4096 and 8192 replace it for every quality level above Off. 8192 uses much more video memory."
+                   "\nDefault: 4096",
+        .labels = {"Game", "4096", "8192"},
+    },
+    new settings_ui::Setting{
+        .key = "DynamicQuality",
+        .binding = &dynamic_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Dynamic Quality",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "The game lowers bloom and distant-detail quality when frame time rises. "
+                   "Always Full disables that controller and keeps full quality. Applies live."
+                   "\nDefault: Always Full",
+        .labels = {"Game", "Always Full"},
+    },
+    new settings_ui::Setting{
+        .key = "LensFlares",
+        .binding = &lens_flares,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Lens Flares",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Star + Ghost enables the game's star and ghost lens flare passes even where the scene data turns them off. "
+                   "Applies live."
+                   "\nDefault: Game",
+        .labels = {"Game", "Star + Ghost"},
+    },
+    new settings_ui::Setting{
+        .key = "FXAAMode",
+        .binding = &shader_injection.custom_fxaa_mode,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "FXAA",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Applies when the game's anti-aliasing option is set to FXAA.\n"
+                   "Improved uses a longer edge search and subpixel blending.\n"
+                   "Default: Improved",
+        .labels = {"Game", "Improved"},
+    },
+    new settings_ui::Setting{
+        .key = "MSAAResolve",
+        .binding = &msaa_resolve,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "MSAA Resolve",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Applies when the game's anti-aliasing option is set to MSAA.\n"
+                   "HDR-Aware weights each sample by its brightness so bright highlights do not alias on edges.\n"
+                   "Default: HDR-Aware",
+        .labels = {"Game", "HDR-Aware"},
+    },
+    new settings_ui::Setting{
+        .key = "ShadowFiltering",
+        .binding = &shader_injection.custom_shadow_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shadow Filtering",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Filtering of the shadow maps on receivers.\n"
+                   "Soft uses the game's wider 4x4-tap filter everywhere. Softer widens it to 6x6 taps.\n"
+                   "Default: Soft",
+        .labels = {"Game", "Soft", "Softer"},
+    },
+
+    // About
+    SectionHeader(ABOUT_SECTION, "Credits and community."),
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::TEXT,
+        .label = "Unofficial community HDR mod built with RenoDX by Carlos Lopez (clshortfuse) and contributors. Not affiliated with Capcom.",
+        .section = ABOUT_SECTION,
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "RenoDX Discord",
+        .section = ABOUT_SECTION,
+        .tooltip = "Opens the RenoDX Discord server.",
+        .tint = ui::TINT_LINK,
+        .on_change = []() { renodx::utils::platform::LaunchURL("https://discord.gg/f26DgNxcx"); },
+    },
+};
+
+void OnPresetOff() {
+  renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
+  renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
+  renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
+  renodx::utils::settings::UpdateSetting("GammaMode", 0.f);
+  renodx::utils::settings::UpdateSetting("SwapChainCustomColorSpace", 0.f);
+  renodx::utils::settings::UpdateSetting("ForceAnisotropy", 0.f);
+  renodx::utils::settings::UpdateSetting("TextureSharpness", 0.f);
+  renodx::utils::settings::UpdateSetting("ShadowResolution", 0.f);
+  renodx::utils::settings::UpdateSetting("DynamicQuality", 0.f);
+  renodx::utils::settings::UpdateSetting("LensFlares", 0.f);
+  renodx::utils::settings::UpdateSetting("FXAAMode", 0.f);
+  renodx::utils::settings::UpdateSetting("MSAAResolve", 0.f);
+  renodx::utils::settings::UpdateSetting("ShadowFiltering", 0.f);
+}
+
+constexpr float MAX_ANISOTROPY = 16.f;
+bool logged_anisotropy = false;
+
+bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& desc) {
+  const bool force_aniso = (force_anisotropy == 1.f);
+  const float mip_lod_bias = -0.5f * texture_sharpness;
+  if (!force_aniso && mip_lod_bias == 0.f) return false;
+  const auto is_wrap = [](reshade::api::texture_address_mode mode) {
+    return mode == reshade::api::texture_address_mode::wrap || mode == reshade::api::texture_address_mode::mirror;
+  };
+  if (!is_wrap(desc.address_u) && !is_wrap(desc.address_v)) return false;
+  if (desc.filter != reshade::api::filter_mode::anisotropic && desc.filter != reshade::api::filter_mode::min_mag_mip_linear) return false;
+
+  if (!logged_anisotropy) {
+    logged_anisotropy = true;
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: first upgraded sampler: filter={:#x} max_anisotropy={} address_u={} address_v={}",
+                                      static_cast<uint32_t>(desc.filter), desc.max_anisotropy,
+                                      static_cast<uint32_t>(desc.address_u), static_cast<uint32_t>(desc.address_v))
+                              .c_str());
+  }
+  if (force_aniso) {
+    desc.filter = reshade::api::filter_mode::anisotropic;
+    desc.max_anisotropy = MAX_ANISOTROPY;
+  }
+  desc.mip_lod_bias = mip_lod_bias;
+  return true;
+}
+
+struct MsaaResolveEntry {
+  reshade::api::device* device = nullptr;
+  reshade::api::resource destination = {0u};
+  reshade::api::resource_view source_view = {0u};
+  reshade::api::resource_view destination_view = {0u};
+  std::array<float, 4> constants = {};
+  renodx::utils::render::RenderPass pass;
+  bool failed = false;
+
+  MsaaResolveEntry() = default;
+  MsaaResolveEntry(const MsaaResolveEntry&) = delete;
+  MsaaResolveEntry& operator=(const MsaaResolveEntry&) = delete;
+
+  ~MsaaResolveEntry() {
+    pass.DestroyAll(device);
+    if (source_view.handle != 0u) {
+      device->destroy_resource_view(source_view);
+    }
+    if (destination_view.handle != 0u) {
+      device->destroy_resource_view(destination_view);
+    }
+  }
+};
+
+// Keyed by the multisampled source resource handle.
+renodx::utils::data::ParallelFlatHashMap<uint64_t, std::shared_ptr<MsaaResolveEntry>, std::shared_mutex> msaa_resolve_entries;
+
+bool OnResolveTextureRegion(reshade::api::command_list* cmd_list,
+                            reshade::api::resource source,
+                            uint32_t source_subresource,
+                            const reshade::api::subresource_box* source_box,
+                            reshade::api::resource dest,
+                            uint32_t dest_subresource,
+                            uint32_t dest_x,
+                            uint32_t dest_y,
+                            uint32_t dest_z,
+                            reshade::api::format format) {
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d11) return false;
+
+  const auto source_desc = device->get_resource_desc(source);
+  const auto dest_desc = device->get_resource_desc(dest);
+
+  static bool logged_first_resolve = false;
+  if (!std::exchange(logged_first_resolve, true)) {
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: first resolve_texture_region: src format={:#x} samples={} size={}x{}, dst format={:#x} samples={} size={}x{}, mode={}",
+                                      static_cast<uint32_t>(source_desc.texture.format), source_desc.texture.samples, source_desc.texture.width, source_desc.texture.height,
+                                      static_cast<uint32_t>(dest_desc.texture.format), dest_desc.texture.samples, dest_desc.texture.width, dest_desc.texture.height,
+                                      msaa_resolve)
+                              .c_str());
+  }
+
+  if (msaa_resolve != 1.f) return false;
+  if (source_box != nullptr || source_subresource != 0u || dest_subresource != 0u) return false;
+  if (dest_x != 0u || dest_y != 0u || dest_z != 0u) return false;
+  if (source_desc.type != reshade::api::resource_type::texture_2d || dest_desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (source_desc.texture.samples <= 1u || dest_desc.texture.samples != 1u) return false;
+  if (source_desc.texture.width != dest_desc.texture.width || source_desc.texture.height != dest_desc.texture.height) return false;
+  if (source_desc.texture.depth_or_layers != 1u || dest_desc.texture.depth_or_layers != 1u) return false;
+  const auto is_float16 = [](reshade::api::format texture_format) {
+    return texture_format == reshade::api::format::r16g16b16a16_float || texture_format == reshade::api::format::r16g16b16a16_typeless;
+  };
+  if (!is_float16(source_desc.texture.format) || !is_float16(dest_desc.texture.format)) return false;
+
+  // Cloned (upgraded) resources would be read and written elsewhere; leave those to the resource upgrader.
+  bool has_clone = false;
+  for (const auto resource : {source, dest}) {
+    renodx::utils::resource::GetResourceInfo(resource, [&has_clone](const renodx::utils::resource::ResourceInfo& info) {
+      has_clone |= info.clone_enabled;
+    });
+  }
+  if (has_clone) return false;
+
+  std::shared_ptr<MsaaResolveEntry> entry;
+  msaa_resolve_entries.if_contains(source.handle, [&entry](const auto& pair) { entry = pair.second; });
+  if (entry != nullptr && entry->destination.handle != dest.handle) {
+    msaa_resolve_entries.erase(source.handle);
+    entry = nullptr;
+  }
+
+  if (entry == nullptr) {
+    entry = std::make_shared<MsaaResolveEntry>();
+    entry->device = device;
+    entry->destination = dest;
+    entry->constants = {static_cast<float>(source_desc.texture.samples), 0.f, 0.f, 0.f};
+
+    const bool created_views =
+        device->create_resource_view(source, reshade::api::resource_usage::shader_resource,
+                                     reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d_multisample, reshade::api::format::r16g16b16a16_float, 0, 1, 0, 1),
+                                     &entry->source_view)
+        && device->create_resource_view(dest, reshade::api::resource_usage::render_target,
+                                        reshade::api::resource_view_desc(reshade::api::format::r16g16b16a16_float),
+                                        &entry->destination_view);
+    if (!created_views) {
+      entry->failed = true;
+      reshade::log::message(reshade::log::level::warning,
+                            std::format("deadrising: MSAA resolve view creation failed (srv={}, rtv={}); using the game's resolve",
+                                        entry->source_view.handle != 0u, entry->destination_view.handle != 0u)
+                                .c_str());
+    } else {
+      auto& pass = entry->pass;
+      pass.render_target_slots.views = {entry->destination_view};
+      pass.render_target_slots.resources = {dest};
+      pass.shader_resource_slots.views = {entry->source_view};
+      pass.shader_resource_slots.resources = {source};
+      pass.render_target_load_op = reshade::api::render_pass_load_op::discard;
+      pass.pipeline_subobjects.vertex_shader = __swap_chain_proxy_vertex_shader_dx11;
+      pass.pipeline_subobjects.pixel_shader = __msaa_resolve_dx11;
+      pass.push_constants[{.slot = 0, .space = 0}] = std::span<const float>(entry->constants);
+    }
+    msaa_resolve_entries.insert_or_assign(source.handle, entry);
+  }
+
+  if (entry->failed) return false;
+  if (!entry->pass.Render(cmd_list)) {
+    entry->failed = true;
+    reshade::log::message(reshade::log::level::warning, "deadrising: MSAA resolve pass failed (pipeline/layout creation); using the game's resolve");
+    return false;
+  }
+
+  static bool logged_first_custom_resolve = false;
+  if (!std::exchange(logged_first_custom_resolve, true)) {
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: first HDR-aware MSAA resolve executed ({} samples)", source_desc.texture.samples).c_str());
+  }
+  return true;
+}
+
+bool OnCreateResource(reshade::api::device* device,
+                      reshade::api::resource_desc& desc,
+                      reshade::api::subresource_data* initial_data,
+                      reshade::api::resource_usage initial_state) {
+  if (msaa_resolve != 1.f || device->get_api() != reshade::api::device_api::d3d11) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.texture.format != reshade::api::format::r16g16b16a16_float && desc.texture.format != reshade::api::format::r16g16b16a16_typeless) return false;
+
+  const bool is_render_target = (desc.usage & reshade::api::resource_usage::render_target) != 0;
+  const bool is_shader_resource = (desc.usage & reshade::api::resource_usage::shader_resource) != 0;
+  const char* added = nullptr;
+  if (desc.texture.samples > 1u) {
+    if (!is_render_target || is_shader_resource) return false;
+    desc.usage |= reshade::api::resource_usage::shader_resource;
+    added = "shader_resource";
+  } else {
+    const bool is_depth = (desc.usage & reshade::api::resource_usage::depth_stencil) != 0;
+    if (is_render_target || !is_shader_resource || is_depth) return false;
+    // D3D11 rejects render-target binding on immutable textures.
+    if ((desc.flags & reshade::api::resource_flags::immutable) != 0) return false;
+    if (desc.heap != reshade::api::memory_heap::gpu_only && desc.heap != reshade::api::memory_heap::unknown) return false;
+    desc.usage |= reshade::api::resource_usage::render_target;
+    added = "render_target";
+  }
+
+  static bool logged_multisampled = false;
+  static bool logged_single_sample = false;
+  bool& logged = (desc.texture.samples > 1u ? logged_multisampled : logged_single_sample);
+  if (!logged) {
+    logged = true;
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: create_resource added {} usage to RGBA16F texture {}x{} samples={}",
+                                      added, desc.texture.width, desc.texture.height, desc.texture.samples)
+                              .c_str());
+  }
+  return true;
+}
+
+void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  std::vector<std::shared_ptr<MsaaResolveEntry>> removed;
+  gtl::erase_if(msaa_resolve_entries, [&](auto& pair) {
+    auto& [source_handle, entry] = pair;
+    if (source_handle != resource.handle && entry->destination.handle != resource.handle) return false;
+    removed.push_back(entry);
+    return true;
+  });
+}
+
+void OnDestroyDevice(reshade::api::device* device) {
+  std::vector<std::shared_ptr<MsaaResolveEntry>> removed;
+  gtl::erase_if(msaa_resolve_entries, [&](auto& pair) {
+    auto& [source_handle, entry] = pair;
+    if (entry->device != device) return false;
+    removed.push_back(entry);
+    return true;
+  });
+}
+
+bool fired_peak_detection = false;
+
+void OnPresent(reshade::api::command_queue* queue,
+               reshade::api::swapchain* swapchain,
+               const reshade::api::rect* source_rect,
+               const reshade::api::rect* dest_rect,
+               uint32_t dirty_rect_count,
+               const reshade::api::rect* dirty_rects) {
+  constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
+  deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
+                               dynamic_quality == 1.f, lens_flares == 1.f);
+
+  if (!fired_peak_detection) {
+    // Retried every present: the first swapchain can be created before DXGI reports the HDR output.
+    const auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
+    if (!peak.has_value()) {
+      static bool logged_unavailable = false;
+      if (!logged_unavailable) {
+        logged_unavailable = true;
+        reshade::log::message(reshade::log::level::info, "deadrising: display peak unavailable yet, retrying");
+      }
+    } else {
+      fired_peak_detection = true;
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: display peak {} nits", peak.value()).c_str());
+      auto* setting = renodx::utils::settings::FindSetting("ToneMapPeakNits");
+      if (setting != nullptr) {
+        const bool at_old_default = setting->GetValue() == setting->default_value;
+        setting->default_value = peak.value();
+        if (at_old_default) {
+          renodx::utils::settings::UpdateSetting("ToneMapPeakNits", peak.value());
+        }
+      }
+    }
+  }
+}
+
+bool initialized = false;
+
+}  // namespace
+
+extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - Dead Rising";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Dead Rising";
+
+BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  switch (fdw_reason) {
+    case DLL_PROCESS_ATTACH:
+      if (!reshade::register_addon(h_module)) return FALSE;
+
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
+      reshade::register_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
+      reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+
+      if (!initialized) {
+        settings_ui::open_sections_by_default = false;
+        settings_ui::default_open_sections = {};
+
+        // Settings removed from the UI: hard-set (game encodes gamma 2.2).
+        shader_injection.color_grade_strength = 1.f;
+        shader_injection.tone_map_hue_correction = 1.f;
+        shader_injection.tone_map_hue_shift = 0.5f;
+        shader_injection.tone_map_hue_processor = 0.f;
+        shader_injection.tone_map_working_color_space = 0.f;
+        shader_injection.tone_map_clamp_color_space = -1.f;
+        shader_injection.tone_map_clamp_peak = -1.f;
+        shader_injection.tone_map_per_channel = 0.f;
+        shader_injection.gamma_correction = 1.f;
+        shader_injection.intermediate_encoding = 2.f;
+        // Swapchain decode must match the intermediate encoding; gamma correction would only double-darken the HUD.
+        shader_injection.swap_chain_decoding = shader_injection.intermediate_encoding;
+        shader_injection.swap_chain_gamma_correction = 0.f;
+        shader_injection.intermediate_color_space = 0.f;
+
+        renodx::mods::shader::force_pipeline_cloning = true;
+        renodx::mods::shader::expected_constant_buffer_space = 50;
+        renodx::mods::shader::expected_constant_buffer_index = 13;
+        renodx::mods::shader::allow_multiple_push_constants = true;
+
+        renodx::mods::swapchain::expected_constant_buffer_index = 13;
+        renodx::mods::swapchain::expected_constant_buffer_space = 50;
+        renodx::mods::swapchain::use_resource_cloning = true;
+        renodx::mods::swapchain::swap_chain_proxy_shaders = {
+            {
+                reshade::api::device_api::d3d11,
+                {
+                    .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+                    .pixel_shader = __swap_chain_proxy_pixel_shader_dx11,
+                },
+            },
+            {
+                reshade::api::device_api::d3d12,
+                {
+                    .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+                    .pixel_shader = __swap_chain_proxy_pixel_shader_dx12,
+                },
+            },
+        };
+
+        // Settings removed from the UI: hard-set (borderless pair is a required black-screen fix).
+        renodx::mods::swapchain::force_borderless = true;
+        renodx::mods::swapchain::prevent_full_screen = true;
+        renodx::mods::swapchain::SetUseHDR10(true);
+        renodx::mods::swapchain::use_resize_buffer = false;
+        renodx::mods::swapchain::use_device_proxy = false;
+        renodx::mods::swapchain::set_color_space = true;
+        shader_injection.swap_chain_encoding = 4.f;
+        shader_injection.swap_chain_encoding_color_space = 1.f;
+        shader_injection.swap_chain_clamp_color_space = 1.f;  // BT2020 (was setting value 2, parsed as value - 1)
+        shader_injection.custom_flip_uv_y = 0.f;
+
+        initialized = true;
+      }
+
+      break;
+    case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
+      reshade::unregister_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::unregister_addon(h_module);
+      break;
+  }
+
+  renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  return TRUE;
+}
