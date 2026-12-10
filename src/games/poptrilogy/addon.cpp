@@ -89,12 +89,43 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Vanilla blends bloom and diffusion in the game's gamma-encoded space. Linear blends them in linear light.",
         .labels = {"Vanilla", "Linear"},
     },
+    new renodx::utils::settings::Setting{
+        .key = "FMVUpscaling",
+        .binding = &shader_injection.fmv_upscaling,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "FMV Upscaling",
+        .section = "FMV",
+        .tooltip = "Filter used to scale the low resolution pre-rendered movies. Bicubic is a sharper Catmull-Rom filter.",
+        .labels = {"Bilinear", "Bicubic"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FMVAutoHDR",
+        .binding = &shader_injection.fmv_autohdr,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "FMV AutoHDR",
+        .section = "FMV",
+        .tooltip = "Expands the SDR movies to HDR (BT.2446a inverse tone mapping) using Peak Brightness and Game Brightness.",
+        .labels = {"Off", "On"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FMVDeband",
+        .binding = &shader_injection.fmv_deband,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "FMV Deband",
+        .section = "FMV",
+        .tooltip = "Smooths 8-bit banding in the movies (gradient deband plus dither) before upscaling and expansion.",
+        .labels = {"Off", "On"},
+    },
 };
 
 constexpr uint32_t POST_SHADER_HASH = 0x9C2679E4;
 constexpr uint32_t WORLD_SHADER_HASH = 0xDB4F6008;
 constexpr uint32_t WORLD_VERTEX_SHADER_HASH = 0xB9A284FF;
 constexpr uint32_t UI_SHADER_HASH = 0xC9A88EE9;
+constexpr uint32_t FMV_SHADER_HASH = 0x7E8DE71E;
 
 // Logs each injected pipeline layout once so the first launch shows the push offset the GLSL must match.
 void LogInjectionLayout(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stage, const char* name) {
@@ -322,6 +353,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         ApplyHudFlag(cmd_list);
         LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
         PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
+        return true;
+      };
+
+      // The FMV movie pipeline is expected to share the UI layout (no game push range, injection at 0 dwords); the log shows the real offset.
+      custom_shaders.at(FMV_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "FMV PS 0x7E8DE71E");
+        PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "FMV PS 0x7E8DE71E");
         return true;
       };
 

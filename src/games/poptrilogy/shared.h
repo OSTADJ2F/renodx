@@ -13,12 +13,22 @@ struct ShaderInjectData {
   float hud;
   // 0 = Vanilla gamma-space bloom/diffusion blend, 1 = Linear. Appended last so earlier offsets stay put.
   float bloom_linear;
+  // FMV movie shader (0x7E8DE71E): 0 = Bilinear, 1 = Bicubic (Catmull-Rom).
+  float fmv_upscaling;
+  // 0 = Off (vanilla value), 1 = On (BT.2446a inverse tone map).
+  float fmv_autohdr;
+  // 0 = Off, 1 = On (gradient deband plus triangular dither).
+  float fmv_deband;
 };
 
 #ifndef __cplusplus
 #ifdef __SLANG__
+// Byte offset of the injection inside the push range; shaders whose pipeline already pushes data set it first.
+#ifndef RENODX_SLANG_INJECTION_OFFSET
+#define RENODX_SLANG_INJECTION_OFFSET 0
+#endif
 struct PushData {
-  [[vk::offset(0)]]
+  [[vk::offset(RENODX_SLANG_INJECTION_OFFSET)]]
   ShaderInjectData shader_injection;
 };
 
