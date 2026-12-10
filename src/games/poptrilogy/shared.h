@@ -24,6 +24,20 @@ struct ShaderInjectData {
   float random_1;
   // Strength of the game's diffusion glow (1 = vanilla).
   float diffusion;
+  // Stylistic OKLab chroma boost (0 = off, 1 = max) that generates colors wider than BT.709, clamped to AP1.
+  float gamut_expansion;
+  // Hue/chrominance correction toward the game's clamped look (processor index, strengths 0-1).
+  float hue_processor;
+  float hue_correction;
+  float blowout;
+  // RenoDX color grading (linear BT.709 relative to paper white); defaults are an exact identity.
+  float grade_exposure;
+  float grade_highlights;
+  float grade_shadows;
+  float grade_contrast;
+  float grade_saturation;
+  float grade_highlight_saturation;
+  float grade_flare;
 };
 
 #ifndef __cplusplus
