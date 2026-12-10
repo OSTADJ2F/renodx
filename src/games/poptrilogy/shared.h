@@ -19,6 +19,11 @@ struct ShaderInjectData {
   float fmv_autohdr;
   // 0 = Off, 1 = On (gradient deband plus triangular dither).
   float fmv_deband;
+  // RenoDX film grain strength (0 = off), applied to the scene before the HUD.
+  float film_grain;
+  float random_1;
+  // Strength of the game's diffusion glow (1 = vanilla).
+  float diffusion;
 };
 
 #ifndef __cplusplus

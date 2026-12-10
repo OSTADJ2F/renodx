@@ -40,6 +40,12 @@ layout(push_constant, std430) uniform Parameters
     float injSceneHdr;
     float injHud;
     float injBloomLinear;
+    float injFmvUpscaling;
+    float injFmvAutohdr;
+    float injFmvDeband;
+    float injFilmGrain;
+    float injRandom;
+    float injDiffusion;
 } parameters;
 
 layout(set = 0, binding = 0) uniform sampler2D images[5];
@@ -255,6 +261,8 @@ void main()
                                         int param_10 = low;
                                         int param_11 = low + 1;
                                         vec3 mapped = mix(lookupColor(param_10), lookupColor(param_11), vec3(fract(position)));
+                                        // RenoDX: the LUT position clamps at 255, so continue real >1 brightness past it while keeping the end tint.
+                                        if (parameters.injSceneHdr == 1.0) mapped *= max(base.y, 1.0);
                                         vec3 v391 = mix(base.xyz, mapped, vec3(value.x));
                                         result.x = v391.x;
                                         result.y = v391.y;
@@ -310,11 +318,11 @@ void main()
                                                             vec3 v527;
                                                             if (parameters.injBloomLinear == 1.0)
                                                             {
-                                                                v527 = encodeGamma(mix(decodeGamma(base.xyz), decodeGamma(diffuse), vec3(0.4078431427478790283203125)));
+                                                                v527 = encodeGamma(mix(decodeGamma(base.xyz), decodeGamma(diffuse), vec3(0.4078431427478790283203125 * parameters.injDiffusion)));
                                                             }
                                                             else
                                                             {
-                                                                v527 = mix(base.xyz, diffuse, vec3(0.4078431427478790283203125));
+                                                                v527 = mix(base.xyz, diffuse, vec3(0.4078431427478790283203125 * parameters.injDiffusion));
                                                             }
                                                             result.x = v527.x;
                                                             result.y = v527.y;
@@ -343,6 +351,17 @@ void main()
                                                                     {
                                                                         if (v594)
                                                                         {
+                                                                            // RenoDX film grain on the scene (port of renodx::effects::ApplyFilmGrain, reference white 1), before the letterbox.
+                                                                            if (parameters.injFilmGrain > 0.0)
+                                                                            {
+                                                                                vec3 lin = pow(max(result.rgb, vec3(0.0)), vec3(2.2));
+                                                                                float density = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0) * 3.0;
+                                                                                float graininess = (density <= 0.0) ? 0.0 : pow(10.0, 0.88 - (0.736 * density) - (0.003 * pow(density, 7.6)));
+                                                                                float randomNumber = fract(sin(dot(uv + parameters.injRandom, vec2(12.9898, 78.233))) * 43758.5453);
+                                                                                float yChange = ((randomNumber * 2.0) - 1.0) * graininess * (parameters.injFilmGrain * 0.03) * 1.667;
+                                                                                lin *= 1.0 + yChange;
+                                                                                result.rgb = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
+                                                                            }
                                                                             bool v603 = gl_FragCoord.y < parameters.target.z;
                                                                             bool v615;
                                                                             if (!v603)

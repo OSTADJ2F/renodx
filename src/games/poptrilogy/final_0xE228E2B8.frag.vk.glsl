@@ -32,7 +32,13 @@ vec4 sampleImage()
 float calibrate(float value)
 {
     // RenoDX: interpolate the 256-entry ramp instead of rounding, so RGBA16F input keeps its precision.
-    if (value > 1.0) return v127.ramp[63][3] * value;  // RenoDX: continue past the ramp for HDR
+    if (value > 1.0)
+    {
+        // RenoDX: continue the ramp's end slope so in-game gamma/contrast don't kink highlights.
+        float ramp255 = v127.ramp[63][3];
+        float slope = (ramp255 - v127.ramp[61][3]) * (255.0 / 8.0);
+        return slope > 0.0 ? ramp255 + slope * (value - 1.0) : ramp255 * value;
+    }
     float x = clamp(value, 0.0, 1.0) * 255.0;
     uint e0 = uint(floor(x)), e1 = min(e0 + 1u, 255u);
     return mix(v127.ramp[e0 / 4u][e0 % 4u], v127.ramp[e1 / 4u][e1 % 4u], fract(x));

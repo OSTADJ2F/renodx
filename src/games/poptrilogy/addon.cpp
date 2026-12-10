@@ -25,6 +25,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
@@ -88,6 +89,26 @@ renodx::utils::settings::Settings settings = {
         .section = "Effects",
         .tooltip = "Vanilla blends bloom and diffusion in the game's gamma-encoded space. Linear blends them in linear light.",
         .labels = {"Vanilla", "Linear"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "Diffusion",
+        .binding = &shader_injection.diffusion,
+        .default_value = 100.f,
+        .label = "Diffusion",
+        .section = "Effects",
+        .tooltip = "Strength of the game's soft-glow diffusion. 100 = vanilla; lower keeps small highlights sharper.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FxGrainStrength",
+        .binding = &shader_injection.film_grain,
+        .default_value = 0.f,
+        .label = "Film Grain",
+        .section = "Effects",
+        .tooltip = "RenoDX film grain on the scene (HUD and movies stay clean).",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
         .key = "FMVUpscaling",
@@ -309,6 +330,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::random::binds.push_back(&shader_injection.random_1);
 
       poptrilogy::spec_constants::Register();
 
@@ -379,6 +401,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
   }
 
+  renodx::utils::random::Use(fdw_reason);
   renodx::utils::settings::Use(fdw_reason, &settings);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
