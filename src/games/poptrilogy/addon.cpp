@@ -1,0 +1,304 @@
+/*
+ * Copyright (C) 2024 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#define ImTextureID ImU64
+
+#define RENODX_MODS_SWAPCHAIN_VERSION 2
+
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <deps/imgui/imgui.h>
+#include <include/reshade.hpp>
+
+#include <format>
+#include <optional>
+#include <string>
+#include <unordered_set>
+
+#include <embed/shaders.h>
+
+#include "../../mods/shader.hpp"
+#include "../../mods/swapchain.hpp"
+#include "../../utils/settings.hpp"
+#include "../../utils/swapchain.hpp"
+#include "./shared.h"
+#include "./spec_constants.hpp"
+
+#pragma comment(lib, "dxgi.lib")
+
+namespace {
+
+renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
+
+ShaderInjectData shader_injection;
+
+renodx::utils::settings::Settings settings = {
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapPeakNits",
+        .binding = &shader_injection.peak_white_nits,
+        .default_value = 1000.f,
+        .label = "Peak Brightness",
+        .section = "Tone Mapping",
+        .tooltip = "Sets the value of peak white in nits. Reset restores the peak Windows reports for this display.",
+        .min = 48.f,
+        .max = 4000.f,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapGameNits",
+        .binding = &shader_injection.diffuse_white_nits,
+        .default_value = 203.f,
+        .label = "Game Brightness",
+        .section = "Tone Mapping",
+        .tooltip = "Sets the value of 100% white in nits",
+        .min = 48.f,
+        .max = 500.f,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapUINits",
+        .binding = &shader_injection.graphics_white_nits,
+        .default_value = 203.f,
+        .label = "UI Brightness",
+        .section = "Tone Mapping",
+        .tooltip = "Scales HUD and menu text brightness relative to Game Brightness (equal values leave the UI unchanged).",
+        .min = 48.f,
+        .max = 500.f,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapGammaCorrection",
+        .binding = &shader_injection.gamma_correction,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Gamma Correction",
+        .section = "Tone Mapping",
+        .tooltip = "Emulates a display EOTF",
+        .labels = {"sRGB", "2.2", "2.4"},
+    },
+    new renodx::utils::settings::Setting{
+        .key = "BloomDiffusionBlend",
+        .binding = &shader_injection.bloom_linear,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Bloom & Diffusion Blend",
+        .section = "Effects",
+        .tooltip = "Vanilla blends bloom and diffusion in the game's gamma-encoded space. Linear blends them in linear light.",
+        .labels = {"Vanilla", "Linear"},
+    },
+};
+
+constexpr uint32_t POST_SHADER_HASH = 0x9C2679E4;
+constexpr uint32_t WORLD_SHADER_HASH = 0xDB4F6008;
+constexpr uint32_t WORLD_VERTEX_SHADER_HASH = 0xB9A284FF;
+constexpr uint32_t UI_SHADER_HASH = 0xC9A88EE9;
+
+// Logs each injected pipeline layout once so the first launch shows the push offset the GLSL must match.
+void LogInjectionLayout(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stage, const char* name) {
+  static std::unordered_set<uint64_t> logged_layouts;
+  renodx::utils::shader::GetPipelineShaderDetails(
+      renodx::utils::state::GetBoundShaderPipeline(cmd_list, stage),
+      [name](const auto& details) {
+        if (!logged_layouts.insert(details.injection_layout.handle).second) return;
+        reshade::log::message(
+            reshade::log::level::info,
+            std::format(
+                "poptrilogy: {} injection layout {:#x}, push range index {}, push offset {} dwords ({} bytes), size {} dwords",
+                name, details.injection_layout.handle, details.injection_index, details.injection_constant_buffer_offset,
+                details.injection_constant_buffer_offset * 4, sizeof(ShaderInjectData) / sizeof(float))
+                .c_str());
+      });
+}
+
+// Logs the live struct and pipeline injection state once per name, then pushes the whole struct explicitly.
+// Stages are the push range's declared visibility; RenoDX's own push (Vulkan) uses shader_stage::all.
+void PushInjectionExplicit(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stage, const char* name) {
+  static std::unordered_set<std::string> logged_names;
+  renodx::utils::shader::GetPipelineShaderDetails(
+      renodx::utils::state::GetBoundShaderPipeline(cmd_list, stage),
+      [cmd_list, name](const auto& details) {
+        if (details.injection_layout.handle == 0u || details.injection_index == -1) return;
+        if (logged_names.insert(name).second) {
+          reshade::log::message(
+              reshade::log::level::info,
+              std::format(
+                  "poptrilogy: {} live struct peak={} diffuse={} graphics={} gamma={} bloom_linear={} scene_hdr={} hud={}; layout {:#x} index {} offset {} visibility {:#x}; renodx push stages {:#x} (all)",
+                  name, shader_injection.peak_white_nits, shader_injection.diffuse_white_nits, shader_injection.graphics_white_nits,
+                  shader_injection.gamma_correction, shader_injection.bloom_linear, shader_injection.scene_hdr, shader_injection.hud,
+                  details.injection_layout.handle, details.injection_index, details.injection_constant_buffer_offset,
+                  static_cast<uint32_t>(details.injection_visibility), static_cast<uint32_t>(reshade::api::shader_stage::all))
+                  .c_str());
+          reshade::log::message(
+              reshade::log::level::info,
+              std::format("poptrilogy: {} explicit push ran: layout {:#x} index {} offset {} count {} stages {:#x}",
+                          name, details.injection_layout.handle, details.injection_index, details.injection_constant_buffer_offset,
+                          sizeof(ShaderInjectData) / sizeof(float), static_cast<uint32_t>(details.injection_visibility))
+                  .c_str());
+        }
+        cmd_list->push_constants(
+            details.injection_visibility,
+            details.injection_layout,
+            static_cast<uint32_t>(details.injection_index),
+            details.injection_constant_buffer_offset,
+            sizeof(ShaderInjectData) / sizeof(float),
+            &shader_injection);
+      });
+}
+
+// World draws after the first post draw of a frame are the HUD.
+bool OnPostDraw(reshade::api::command_list* cmd_list) {
+  static bool logged_first_post = false;
+  if (!logged_first_post) {
+    logged_first_post = true;
+    reshade::log::message(reshade::log::level::info, "poptrilogy: first post draw (0x9C2679E4) seen, HUD flag armed for the rest of the frame");
+  }
+  shader_injection.hud = 1.f;
+  LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "post PS 0x9C2679E4");
+  PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "post PS 0x9C2679E4");
+  return true;
+}
+
+bool OnWorldDraw(reshade::api::command_list* cmd_list) {
+  static bool logged_first_hud = false;
+
+  if (shader_injection.hud != 0.f && !logged_first_hud) {
+    logged_first_hud = true;
+    reshade::log::message(reshade::log::level::info, "poptrilogy: first HUD-flagged world draw (0xDB4F6008)");
+  }
+
+  LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "world PS 0xDB4F6008");
+  PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "world PS 0xDB4F6008");
+  return true;
+}
+
+bool fired_peak_detection = false;
+
+void OnPresent(reshade::api::command_queue* queue,
+               reshade::api::swapchain* swapchain,
+               const reshade::api::rect* source_rect,
+               const reshade::api::rect* dest_rect,
+               uint32_t dirty_rect_count,
+               const reshade::api::rect* dirty_rects) {
+  shader_injection.hud = 0.f;
+  if (fired_peak_detection) return;
+
+  // Retried every present: the first swapchain can be created before DXGI reports the HDR output.
+  std::optional<float> peak = renodx::utils::swapchain::GetPeakNits(swapchain);
+  if (!peak.has_value()) {
+    // GetPeakNits is DXGI-only; Vulkan swapchains need the output under their window looked up directly.
+    const auto find_output_peak = [](HWND hwnd) -> std::optional<float> {
+      HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+      if (monitor == nullptr || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return std::nullopt;
+
+      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+      for (UINT a = 0; factory->EnumAdapters(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+          DXGI_OUTPUT_DESC desc = {};
+          Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+          if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor && SUCCEEDED(output.As(&output6))) {
+            DXGI_OUTPUT_DESC1 desc1 = {};
+            if (SUCCEEDED(output6->GetDesc1(&desc1))
+                && (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    || desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                && desc1.MaxLuminance > 0.f) {
+              return desc1.MaxLuminance;
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    };
+    peak = find_output_peak(static_cast<HWND>(swapchain->get_hwnd()));
+  }
+  if (!peak.has_value()) {
+    static bool logged_unavailable = false;
+    if (!logged_unavailable) {
+      logged_unavailable = true;
+      reshade::log::message(reshade::log::level::info, "poptrilogy: display peak unavailable yet, retrying");
+    }
+    return;
+  }
+
+  fired_peak_detection = true;
+  reshade::log::message(reshade::log::level::info, std::format("poptrilogy: display peak {} nits", peak.value()).c_str());
+  auto* setting = renodx::utils::settings::FindSetting("ToneMapPeakNits");
+  if (setting == nullptr) return;
+  const bool at_old_default = setting->GetValue() == setting->default_value;
+  setting->default_value = peak.value();
+  if (at_old_default) {
+    renodx::utils::settings::UpdateSetting("ToneMapPeakNits", peak.value());
+  }
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - Prince of Persia (OpenJade)";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Prince of Persia: The Sands of Time trilogy on OpenJade";
+
+BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  switch (fdw_reason) {
+    case DLL_PROCESS_ATTACH: {
+      if (!reshade::register_addon(h_module)) return FALSE;
+
+      poptrilogy::spec_constants::Register();
+
+      // Scene HDR is always on in HDR output; the shaders still read the field.
+      shader_injection.scene_hdr = 1.f;
+
+      renodx::mods::swapchain::use_resource_cloning = true;
+      renodx::mods::swapchain::SetUseHDR10(true);
+      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
+      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
+      renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+
+      // Always set to true for Vulkan
+      renodx::mods::shader::allow_multiple_push_constants = true;
+      // Injection must be visible to the stages that read it (world VS + every PS). The default (pixel | compute) made
+      // RenoDX add a compute-only push range next to the game's vertex|pixel range, so graphics shaders read zeros.
+      renodx::mods::shader::minimum_constant_buffer_stages = reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel;
+
+      for (const auto old_format : {reshade::api::format::b8g8r8a8_unorm, reshade::api::format::b8g8r8a8_typeless}) {
+        renodx::mods::swapchain::resource_upgrade_infos.push_back({
+            .old_format = old_format,
+            .new_format = reshade::api::format::r16g16b16a16_float,
+            .use_resource_view_cloning = true,
+            .dimensions = {
+                .width = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+                .height = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+                .depth = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+            },
+            .usage_include = reshade::api::resource_usage::render_target,
+        });
+      }
+
+      custom_shaders.at(POST_SHADER_HASH).on_draw = &OnPostDraw;
+      custom_shaders.at(WORLD_SHADER_HASH).on_draw = &OnWorldDraw;
+      custom_shaders.at(WORLD_VERTEX_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
+        PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
+        return true;
+      };
+      custom_shaders.at(UI_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
+        PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
+        return true;
+      };
+
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
+      break;
+    }
+    case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      poptrilogy::spec_constants::Unregister();
+      reshade::unregister_addon(h_module);
+      break;
+  }
+
+  renodx::utils::settings::Use(fdw_reason, &settings);
+  renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  return TRUE;
+}

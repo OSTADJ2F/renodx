@@ -1,0 +1,13 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "poptrilogy",
+  "title": "Prince of Persia: The Sands of Time Trilogy (OpenJade)",
+  "status": "experimental",
+  "deploy": {
+    "steam_appid": 13600,
+    "game_exe": "openjade.exe",
+    "process_name": "openjade.exe",
+    "api": "vulkan",
+    "architecture": "x64"
+  }
+}

@@ -1,0 +1,51 @@
+#ifndef SRC_POPTRILOGY_SHARED_H_
+#define SRC_POPTRILOGY_SHARED_H_
+
+// Must be 32bit aligned
+// Should be 4x32
+struct ShaderInjectData {
+  float peak_white_nits;
+  float diffuse_white_nits;
+  float graphics_white_nits;
+  float gamma_correction;
+  float scene_hdr;
+  // Per-frame flag set by the addon after the first post draw; the world shader then draws HUD.
+  float hud;
+  // 0 = Vanilla gamma-space bloom/diffusion blend, 1 = Linear. Appended last so earlier offsets stay put.
+  float bloom_linear;
+};
+
+#ifndef __cplusplus
+#ifdef __SLANG__
+struct PushData {
+  [[vk::offset(0)]]
+  ShaderInjectData shader_injection;
+};
+
+[[vk::push_constant]]
+PushData gPush;
+#define shader_injection gPush.shader_injection
+#else
+#if ((__SHADER_TARGET_MAJOR == 5 && __SHADER_TARGET_MINOR >= 1) || __SHADER_TARGET_MAJOR >= 6)
+cbuffer shader_injection : register(b13, space50) {
+#elif (__SHADER_TARGET_MAJOR < 5) || ((__SHADER_TARGET_MAJOR == 5) && (__SHADER_TARGET_MINOR < 1))
+cbuffer shader_injection : register(b13) {
+#endif
+  ShaderInjectData shader_injection : packoffset(c0);
+}
+#endif
+
+#define RENODX_PEAK_WHITE_NITS             shader_injection.peak_white_nits
+#define RENODX_DIFFUSE_WHITE_NITS          shader_injection.diffuse_white_nits
+#define RENODX_GRAPHICS_WHITE_NITS         shader_injection.graphics_white_nits
+#define RENODX_GAMMA_CORRECTION            shader_injection.gamma_correction
+#define RENODX_INTERMEDIATE_ENCODING       (RENODX_GAMMA_CORRECTION + 1.f)
+#define RENODX_SWAP_CHAIN_SCALING_NITS     RENODX_DIFFUSE_WHITE_NITS
+#define RENODX_SWAP_CHAIN_CLAMP_NITS       RENODX_PEAK_WHITE_NITS
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET    renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_HDR10
+
+#include "../../shaders/renodx.hlsl"
+
+#endif
+
+#endif  // SRC_POPTRILOGY_SHARED_H_
