@@ -17,6 +17,9 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <atomic>
+#include <shared_mutex>
+#include <unordered_map>
 
 #include <embed/shaders.h>
 
@@ -145,12 +148,44 @@ void PushInjectionExplicit(reshade::api::command_list* cmd_list, reshade::api::p
       });
 }
 
+// Per-command-list HUD state: world draws recorded after the post chain on the same command list are the HUD.
+struct HudState {
+  std::shared_mutex mutex;
+  std::unordered_map<reshade::api::command_list*, bool> after_post_by_command_list;
+};
+HudState hud_state;
+
+// Sets the injected HUD flag from this command list's state; must run before the push.
+void ApplyHudFlag(reshade::api::command_list* cmd_list) {
+  bool after_post = false;
+  {
+    std::shared_lock lock(hud_state.mutex);
+    const auto it = hud_state.after_post_by_command_list.find(cmd_list);
+    after_post = (it != hud_state.after_post_by_command_list.end()) && it->second;
+  }
+  shader_injection.hud = after_post ? 1.f : 0.f;
+}
+
+void OnResetCommandList(reshade::api::command_list* cmd_list) {
+  std::unique_lock lock(hud_state.mutex);
+  hud_state.after_post_by_command_list.erase(cmd_list);
+}
+
+void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
+  std::unique_lock lock(hud_state.mutex);
+  hud_state.after_post_by_command_list.erase(cmd_list);
+}
+
 // World draws after the first post draw of a frame are the HUD.
 bool OnPostDraw(reshade::api::command_list* cmd_list) {
   static bool logged_first_post = false;
   if (!logged_first_post) {
     logged_first_post = true;
     reshade::log::message(reshade::log::level::info, "poptrilogy: first post draw (0x9C2679E4) seen, HUD flag armed for the rest of the frame");
+  }
+  {
+    std::unique_lock lock(hud_state.mutex);
+    hud_state.after_post_by_command_list[cmd_list] = true;
   }
   shader_injection.hud = 1.f;
   LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "post PS 0x9C2679E4");
@@ -160,6 +195,8 @@ bool OnPostDraw(reshade::api::command_list* cmd_list) {
 
 bool OnWorldDraw(reshade::api::command_list* cmd_list) {
   static bool logged_first_hud = false;
+
+  ApplyHudFlag(cmd_list);
 
   if (shader_injection.hud != 0.f && !logged_first_hud) {
     logged_first_hud = true;
@@ -276,21 +313,29 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       custom_shaders.at(POST_SHADER_HASH).on_draw = &OnPostDraw;
       custom_shaders.at(WORLD_SHADER_HASH).on_draw = &OnWorldDraw;
       custom_shaders.at(WORLD_VERTEX_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        ApplyHudFlag(cmd_list);
         LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
         PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
         return true;
       };
       custom_shaders.at(UI_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        ApplyHudFlag(cmd_list);
         LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
         PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "UI PS 0xC9A88EE9");
         return true;
       };
 
       reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
+      reshade::log::message(reshade::log::level::info,
+                            "poptrilogy-hud: per-command-list HUD flag cleared on reset_command_list and destroy_command_list");
       break;
     }
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
       poptrilogy::spec_constants::Unregister();
       reshade::unregister_addon(h_module);
       break;
