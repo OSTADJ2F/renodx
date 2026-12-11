@@ -13,6 +13,7 @@
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
+#include <array>
 #include <format>
 #include <optional>
 #include <string>
@@ -25,27 +26,151 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
 #include "./spec_constants.hpp"
+#include "./ui.hpp"
 
 #pragma comment(lib, "dxgi.lib")
 
 namespace {
 
+namespace ui = poptrilogy_ui;
+namespace settings_ui = renodx::utils::settings;
+
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
 ShaderInjectData shader_injection;
 
-renodx::utils::settings::Settings settings = {
+constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
+constexpr const char* HUE_CORRECTION_SECTION = "Hue Correction";
+constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
+constexpr const char* EFFECTS_SECTION = "Effects";
+constexpr const char* FMV_SECTION = "FMV";
+constexpr const char* ABOUT_SECTION = "About";
+
+constexpr std::array<const char*, 6> SECTIONS = {TONE_MAPPING_SECTION, HUE_CORRECTION_SECTION, COLOR_GRADING_SECTION, EFFECTS_SECTION, FMV_SECTION, ABOUT_SECTION};
+constexpr const char* UI_CONFIG_SECTION = "renodx-poptrilogy-ui";
+
+// Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
+// section is drawn: the first call seeds ImGui's state storage, later calls write changes back.
+void SyncSectionStates(const char* current_setting_label) {
+  static std::array<int, SECTIONS.size()> last_open = {};
+  static bool seeded = false;
+
+  // The section tree nodes are hashed outside the setting's PushID scope.
+  ImGui::PopID();
+  ImGuiStorage* storage = ImGui::GetStateStorage();
+  for (size_t i = 0; i < SECTIONS.size(); i++) {
+    const ImGuiID id = ImGui::GetID(SECTIONS[i]);
+    if (!seeded) {
+      int open = 0;
+      reshade::get_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
+      storage->SetInt(id, open);
+      last_open[i] = open;
+    } else {
+      const int open = storage->GetInt(id, 0) != 0 ? 1 : 0;
+      if (open != last_open[i]) {
+        last_open[i] = open;
+        reshade::set_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
+      }
+    }
+  }
+  seeded = true;
+  ImGui::PushID(std::format("##Key{}", current_setting_label).c_str());
+}
+
+settings_ui::Setting* SectionHeader(const char* section, const char* caption) {
+  return new settings_ui::Setting{
+      .value_type = settings_ui::SettingValueType::CUSTOM,
+      .label = std::format("##{} header", section),
+      .section = section,
+      .tint = ui::TINT_SECTION,
+      .on_draw = [caption]() { return ui::DrawCaption(caption); },
+  };
+}
+
+settings_ui::Settings settings = {
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::TEXT,
+        .label = "RenoDX for Prince of Persia: The Sands of Time Trilogy Made By Ostad Gaming",
+        .tint = ui::TINT_TITLE,
+        .is_sticky = true,
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "Ko-fi",
+        .on_draw = []() {
+          SyncSectionStates("Ko-fi");
+          constexpr ImU32 kofi_red = IM_COL32(255, 94, 91, 255);
+          constexpr ImU32 kofi_red_hover = IM_COL32(255, 120, 117, 255);
+          constexpr ImU32 kofi_white = IM_COL32_WHITE;
+          constexpr const char* kofi_text = "Buy Ostad a coffee";
+
+          const float height = ImGui::GetFrameHeight() * 1.4f;
+          const bool clicked = ImGui::InvisibleButton("##kofi", ImVec2(ImGui::GetContentRegionAvail().x, height));
+          const bool hovered = ImGui::IsItemHovered();
+          if (hovered) {
+            ImGui::SetTooltip("Opens ko-fi.com/ostadgaming");
+          }
+
+          const ImVec2 min = ImGui::GetItemRectMin();
+          const ImVec2 max = ImGui::GetItemRectMax();
+          ImDrawList* draw_list = ImGui::GetWindowDrawList();
+          draw_list->AddRectFilled(min, max, hovered ? kofi_red_hover : kofi_red, height * 0.5f);
+
+          // Logo: white cup with a ring handle on the right and a red heart inside the cup.
+          const float logo_size = height * 0.5f;
+          const float logo_gap = logo_size * 0.5f;
+          const ImVec2 text_size = ImGui::CalcTextSize(kofi_text);
+          const float content_width = logo_size + logo_gap + text_size.x;
+          const float logo_x = min.x + ((max.x - min.x) - content_width) * 0.5f;
+          const float center_y = (min.y + max.y) * 0.5f;
+
+          const float cup_right = logo_x + logo_size * 0.75f;
+          draw_list->AddRectFilled({logo_x, center_y - logo_size * 0.4f}, {cup_right, center_y + logo_size * 0.4f}, kofi_white,
+                                   logo_size * 0.12f);
+          draw_list->AddCircle({cup_right, center_y}, logo_size * 0.22f, kofi_white, 16, logo_size * 0.1f);
+          const float heart_x = logo_x + logo_size * 0.375f;
+          const float heart_y = center_y + logo_size * 0.02f;
+          draw_list->AddCircleFilled({heart_x - logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddCircleFilled({heart_x + logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddTriangleFilled({heart_x - logo_size * 0.18f, heart_y - logo_size * 0.01f},
+                                       {heart_x + logo_size * 0.18f, heart_y - logo_size * 0.01f}, {heart_x, heart_y + logo_size * 0.18f},
+                                       kofi_red);
+
+          const ImVec2 text_pos = {logo_x + logo_size + logo_gap, center_y - text_size.y * 0.5f};
+          draw_list->AddText(text_pos, kofi_white, kofi_text);
+
+          if (clicked) {
+            renodx::utils::platform::LaunchURL("https://ko-fi.com/ostadgaming");
+          }
+          return false;
+        },
+        .is_sticky = true,
+    },
+    SectionHeader(TONE_MAPPING_SECTION, "Display range and brightness."),
+    SectionHeader(HUE_CORRECTION_SECTION, "Keeps bright colors from shifting or blowing out."),
+    SectionHeader(COLOR_GRADING_SECTION, "Exposure, contrast and color."),
+    SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
+    SectionHeader(FMV_SECTION, "Pre-rendered cutscenes."),
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Reset All",
+        .tooltip = "Restores every setting in this panel to its default value.",
+        .tint = ui::TINT_RESET,
+        .on_change = []() { settings_ui::ResetSettings(); },
+    },
+
     new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
         .binding = &shader_injection.peak_white_nits,
         .default_value = 1000.f,
         .label = "Peak Brightness",
-        .section = "Tone Mapping",
+        .section = TONE_MAPPING_SECTION,
         .tooltip = "Sets the value of peak white in nits. Reset restores the peak Windows reports for this display.",
         .min = 48.f,
         .max = 4000.f,
@@ -55,7 +180,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.diffuse_white_nits,
         .default_value = 203.f,
         .label = "Game Brightness",
-        .section = "Tone Mapping",
+        .section = TONE_MAPPING_SECTION,
         .tooltip = "Sets the value of 100% white in nits",
         .min = 48.f,
         .max = 500.f,
@@ -65,7 +190,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.graphics_white_nits,
         .default_value = 203.f,
         .label = "UI Brightness",
-        .section = "Tone Mapping",
+        .section = TONE_MAPPING_SECTION,
         .tooltip = "Scales HUD and menu text brightness relative to Game Brightness (equal values leave the UI unchanged).",
         .min = 48.f,
         .max = 500.f,
@@ -76,7 +201,7 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "Gamma Correction",
-        .section = "Tone Mapping",
+        .section = TONE_MAPPING_SECTION,
         .tooltip = "Emulates a display EOTF",
         .labels = {"sRGB", "2.2", "2.4"},
     },
@@ -86,7 +211,7 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "Hue Processor",
-        .section = "Color",
+        .section = HUE_CORRECTION_SECTION,
         .tooltip = "Color space used for hue and blowout correction.",
         .labels = {"OKLab", "ICtCp", "darktable UCS"},
     },
@@ -95,7 +220,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.hue_correction,
         .default_value = 50.f,
         .label = "Hue Correction",
-        .section = "Color",
+        .section = HUE_CORRECTION_SECTION,
         .tooltip = "Matches highlight hue to the original game's clipped look.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
@@ -105,7 +230,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.blowout,
         .default_value = 50.f,
         .label = "Blowout",
-        .section = "Color",
+        .section = HUE_CORRECTION_SECTION,
         .tooltip = "Desaturates highlights toward white like the original game. 0 keeps fully saturated HDR highlights.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
@@ -115,7 +240,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_exposure,
         .default_value = 1.f,
         .label = "Exposure",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .max = 2.f,
         .format = "%.2f",
     },
@@ -124,7 +249,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_highlights,
         .default_value = 50.f,
         .label = "Highlights",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
@@ -133,7 +258,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_shadows,
         .default_value = 50.f,
         .label = "Shadows",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
@@ -142,7 +267,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_contrast,
         .default_value = 50.f,
         .label = "Contrast",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
@@ -151,7 +276,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_saturation,
         .default_value = 50.f,
         .label = "Saturation",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
@@ -160,7 +285,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_highlight_saturation,
         .default_value = 50.f,
         .label = "Highlight Saturation",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .tooltip = "Adds or removes highlight color.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
@@ -170,7 +295,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.grade_flare,
         .default_value = 0.f,
         .label = "Flare",
-        .section = "Color Grading",
+        .section = COLOR_GRADING_SECTION,
         .tooltip = "Flare/Glare Compensation",
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
@@ -181,7 +306,7 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "Bloom & Diffusion Blend",
-        .section = "Effects",
+        .section = EFFECTS_SECTION,
         .tooltip = "Vanilla blends bloom and diffusion in the game's gamma-encoded space. Linear blends them in linear light.",
         .labels = {"Vanilla", "Linear"},
     },
@@ -190,7 +315,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.diffusion,
         .default_value = 25.f,
         .label = "Diffusion",
-        .section = "Effects",
+        .section = EFFECTS_SECTION,
         .tooltip = "Strength of the game's soft-glow diffusion. 100 = vanilla; lower keeps small highlights sharper.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
@@ -200,7 +325,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.film_grain,
         .default_value = 0.f,
         .label = "Film Grain",
-        .section = "Effects",
+        .section = EFFECTS_SECTION,
         .tooltip = "RenoDX film grain on the scene (HUD and movies stay clean).",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
@@ -210,7 +335,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.gamut_expansion,
         .default_value = 0.f,
         .label = "Gamut Expansion",
-        .section = "Effects",
+        .section = EFFECTS_SECTION,
         .tooltip = "Generates wider-than-BT.709 colors from saturated ones. The game is authored in BT.709, so this is a stylistic expansion; 0 = accurate.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
@@ -221,7 +346,7 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "FMV Upscaling",
-        .section = "FMV",
+        .section = FMV_SECTION,
         .tooltip = "Filter used to scale the low resolution pre-rendered movies. Bicubic is a sharper Catmull-Rom filter.",
         .labels = {"Bilinear", "Bicubic"},
     },
@@ -231,7 +356,7 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "FMV AutoHDR",
-        .section = "FMV",
+        .section = FMV_SECTION,
         .tooltip = "Expands the SDR movies to HDR (BT.2446a inverse tone mapping) using Peak Brightness and Game Brightness.",
         .labels = {"Off", "On"},
     },
@@ -241,9 +366,23 @@ renodx::utils::settings::Settings settings = {
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "FMV Deband",
-        .section = "FMV",
+        .section = FMV_SECTION,
         .tooltip = "Smooths 8-bit banding in the movies (gradient deband plus dither) before upscaling and expansion.",
         .labels = {"Off", "On"},
+    },
+    SectionHeader(ABOUT_SECTION, "Credits and community."),
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::TEXT,
+        .label = "Unofficial community HDR mod built with RenoDX by Carlos Lopez (clshortfuse) and contributors. Runs on the OpenJade engine reimplementation. Not affiliated with Ubisoft.",
+        .section = ABOUT_SECTION,
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "RenoDX Discord",
+        .section = ABOUT_SECTION,
+        .tooltip = "Opens the RenoDX Discord server.",
+        .tint = ui::TINT_LINK,
+        .on_change = []() { renodx::utils::platform::LaunchURL("https://discord.gg/f26DgNxcx"); },
     },
 };
 
