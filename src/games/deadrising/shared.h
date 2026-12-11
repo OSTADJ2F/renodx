@@ -78,6 +78,15 @@ struct ShaderInjectData {
   float custom_cinf_anchor;
   float custom_renodrt_method;
   float custom_renodrt_white_clip;
+  float custom_alpha_coverage;
+  float custom_bloom_type;
+  float custom_bloom_strength;
+  float custom_bloom_fft_active;
+  float custom_bloom_rect_x;
+  float custom_bloom_rect_y;
+  float custom_bloom_rect_width;
+  float custom_bloom_rect_height;
+  float custom_cinf_strength;
 };
 
 #ifndef __cplusplus
@@ -127,8 +136,10 @@ cbuffer shader_injection : register(b13) {
 #define CUSTOM_GAMMA_MODE                     shader_injection.custom_gamma_mode
 #define CUSTOM_CINF_SCALING                    shader_injection.custom_cinf_scaling
 #define CUSTOM_CINF_ANCHOR                     shader_injection.custom_cinf_anchor
+#define CUSTOM_CINF_STRENGTH                   shader_injection.custom_cinf_strength
 #define CUSTOM_FXAA_MODE                       shader_injection.custom_fxaa_mode
 #define CUSTOM_SHADOW_QUALITY                  shader_injection.custom_shadow_quality
+#define CUSTOM_ALPHA_COVERAGE                  shader_injection.custom_alpha_coverage
 
 #include "../../shaders/renodx.hlsl"
 

@@ -36,7 +36,6 @@ float3 LevelsDecode(float3 gamma_rgb) {
 }
 
 static const float TONE_MAP_TYPE_C_INFINITY = 4.f;
-static const float CINF_STRENGTH = 1.5f;
 static const float CINF_SCALING_MAX_CHANNEL = 0.f;
 static const float CINF_SCALING_LUMINANCE = 1.f;
 static const float CINF_SCALING_PER_CHANNEL = 2.f;
@@ -66,13 +65,13 @@ void main(
       float peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
       float anchor = min(CUSTOM_CINF_ANCHOR, CUSTOM_CINF_ANCHOR * peak);
       if (CUSTOM_CINF_SCALING == CINF_SCALING_MAX_CHANNEL) {
-        graded = renodx::tonemap::c_infinity_rolloff::MaxChannel(graded, peak, anchor, CINF_STRENGTH);
+        graded = renodx::tonemap::c_infinity_rolloff::MaxChannel(graded, peak, anchor, CUSTOM_CINF_STRENGTH);
       } else if (CUSTOM_CINF_SCALING == CINF_SCALING_LUMINANCE) {
         float y = renodx::color::y::from::BT709(graded);
-        float y_rolled = renodx::tonemap::CInfinityRollOff(y, peak, anchor, CINF_STRENGTH);
+        float y_rolled = renodx::tonemap::CInfinityRollOff(y, peak, anchor, CUSTOM_CINF_STRENGTH);
         graded *= y > 0.f ? y_rolled / y : 1.f;
       } else {
-        graded = renodx::tonemap::CInfinityRollOff(graded, (float3)peak, (float3)anchor, CINF_STRENGTH);
+        graded = renodx::tonemap::CInfinityRollOff(graded, (float3)peak, (float3)anchor, CUSTOM_CINF_STRENGTH);
       }
       renodx::draw::Config config = renodx::draw::BuildConfig();
       config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;

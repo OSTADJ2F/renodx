@@ -29,6 +29,7 @@
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
 #include "./shared.h"
 #include "./ui.hpp"
@@ -37,6 +38,29 @@ namespace {
 
 namespace ui = deadrising_ui;
 namespace settings_ui = renodx::utils::settings;
+
+ShaderInjectData shader_injection;
+float bloom_radius = 1.25f;
+
+// Hook of the bloom composite draw (PS 0xF45BE8CF). In FFT mode the scene is convolved here and bound to t4 for the shader;
+// when the chain fails the shader falls back to the game's bloom.
+bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
+  static bool logged_hook = false;
+  if (!std::exchange(logged_hook, true)) {
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: bloom composite hook 0xF45BE8CF seen (bloom type {})", shader_injection.custom_bloom_type).c_str());
+  }
+
+  std::array<float, 4> buffer_rect = {};
+  const bool fft_active = shader_injection.custom_bloom_type == 2.f
+                          && deadrising_bloom_fft::OnDraw(cmd_list, bloom_radius, &buffer_rect);
+  shader_injection.custom_bloom_fft_active = fft_active ? 1.f : 0.f;
+  shader_injection.custom_bloom_rect_x = buffer_rect[0];
+  shader_injection.custom_bloom_rect_y = buffer_rect[1];
+  shader_injection.custom_bloom_rect_width = buffer_rect[2];
+  shader_injection.custom_bloom_rect_height = buffer_rect[3];
+  return true;
+}
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x2A7B54B6),  // XfFilter levels
@@ -53,13 +77,13 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x280B2176),  // XfWater OceanBackFacePS (HDR scattering)
     CustomShaderEntry(0xC968475B),  // XfWater UnderWaterPS (HDR scattering)
     CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
+    {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
 #include "./shadow_receiver_shaders.h"
+#include "./alpha_coverage_shaders.h"
     // CustomSwapchainShader(0x00000000),
     // BypassShaderEntry(0x00000000),
     // __ALL_CUSTOM_SHADERS
 };
-
-ShaderInjectData shader_injection;
 
 float force_anisotropy = 1.f;
 float shadow_resolution = 1.f;
@@ -72,10 +96,11 @@ float msaa_resolve = 1.f;
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
 constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
 constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
+constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 5> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, IMAGE_QUALITY_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 6> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
 
 // Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
@@ -264,6 +289,20 @@ settings_ui::Settings settings = {
         .is_visible = []() { return shader_injection.tone_map_type == 4.f; },
     },
     new settings_ui::Setting{
+        .key = "CInfinityStrength",
+        .binding = &shader_injection.custom_cinf_strength,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shoulder Strength",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "How hard highlights are compressed toward peak. Lower is softer; values below about 0.7 can slightly exceed Peak Brightness.\n"
+                   "Default: 1.00",
+        .min = 0.6f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_visible = []() { return shader_injection.tone_map_type == 4.f; },
+    },
+    new settings_ui::Setting{
         .key = "ToneMapPeakNits",
         .binding = &shader_injection.peak_white_nits,
         .default_value = 1000.f,
@@ -422,6 +461,42 @@ settings_ui::Settings settings = {
         },
     },
 
+    // Bloom
+    SectionHeader(BLOOM_SECTION, "Glow around bright lights."),
+    new settings_ui::Setting{
+        .key = "BloomMode",
+        .binding = &shader_injection.custom_bloom_type,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Bloom Mode",
+        .section = BLOOM_SECTION,
+        .tooltip = "Game is the game's bloom. Vanilla+ adds the game's bloom in linear light: same glow, no washed-out highlights. FFT convolves the scene with a large glare kernel on the GPU in linear light "
+                   "and replaces the game's bloom, star and ghost lens flares."
+                   "\nDefault: Vanilla+",
+        .labels = {"Game", "Vanilla+", "FFT"},
+    },
+    new settings_ui::Setting{
+        .key = "BloomStrength",
+        .binding = &shader_injection.custom_bloom_strength,
+        .default_value = 50.f,
+        .label = "Strength",
+        .section = BLOOM_SECTION,
+        .tooltip = "How much glow is blended into the image. Default: 50.",
+        .parse = [](float value) { return 0.2f * (value / 100.f) * (value / 100.f); },
+        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
+    },
+    new settings_ui::Setting{
+        .key = "BloomRadius",
+        .binding = &bloom_radius,
+        .default_value = 50.f,
+        .label = "Radius",
+        .section = BLOOM_SECTION,
+        .tooltip = "Width of the glow. Default: 50.",
+        .parse = [](float value) { return 0.5f + value * 0.015f; },
+        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
+    },
+
     // Image Quality
     SectionHeader(IMAGE_QUALITY_SECTION, "Filtering and anti-aliasing."),
     new settings_ui::Setting{
@@ -528,6 +603,17 @@ settings_ui::Settings settings = {
                    "Default: Soft",
         .labels = {"Game", "Soft", "Softer"},
     },
+    new settings_ui::Setting{
+        .key = "AlphaToCoverage",
+        .binding = &shader_injection.custom_alpha_coverage,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Alpha To Coverage",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "MSAA only",
+        .labels = {"Game", "Smooth"},
+    },
 
     // About
     SectionHeader(ABOUT_SECTION, "Credits and community."),
@@ -568,6 +654,8 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FXAAMode", 0.f);
   renodx::utils::settings::UpdateSetting("MSAAResolve", 0.f);
   renodx::utils::settings::UpdateSetting("ShadowFiltering", 0.f);
+  renodx::utils::settings::UpdateSetting("AlphaToCoverage", 0.f);
+  renodx::utils::settings::UpdateSetting("BloomMode", 0.f);
 }
 
 constexpr float MAX_ANISOTROPY = 16.f;
@@ -784,6 +872,7 @@ void OnDestroyDevice(reshade::api::device* device) {
     removed.push_back(entry);
     return true;
   });
+  deadrising_bloom_fft::OnDestroyDevice(device);
 }
 
 bool fired_peak_detection = false;
@@ -913,6 +1002,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
   }
 
+  // RenderPass restores the game's render targets, viewports and pipelines from this snapshot after the FFT passes,
+  // which run inside the bloom composite draw.
+  renodx::utils::state::use_snapshot = true;
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
