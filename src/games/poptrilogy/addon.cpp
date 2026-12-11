@@ -188,7 +188,7 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "Diffusion",
         .binding = &shader_injection.diffusion,
-        .default_value = 100.f,
+        .default_value = 25.f,
         .label = "Diffusion",
         .section = "Effects",
         .tooltip = "Strength of the game's soft-glow diffusion. 100 = vanilla; lower keeps small highlights sharper.",
