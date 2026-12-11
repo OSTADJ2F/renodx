@@ -67,7 +67,7 @@ void SyncSectionStates(const char* current_setting_label) {
   for (size_t i = 0; i < SECTIONS.size(); i++) {
     const ImGuiID id = ImGui::GetID(SECTIONS[i]);
     if (!seeded) {
-      int open = 0;
+      int open = 1;
       reshade::get_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
       storage->SetInt(id, open);
       last_open[i] = open;
@@ -152,11 +152,6 @@ settings_ui::Settings settings = {
         },
         .is_sticky = true,
     },
-    SectionHeader(TONE_MAPPING_SECTION, "Display range and brightness."),
-    SectionHeader(HUE_CORRECTION_SECTION, "Keeps bright colors from shifting or blowing out."),
-    SectionHeader(COLOR_GRADING_SECTION, "Exposure, contrast and color."),
-    SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
-    SectionHeader(FMV_SECTION, "Pre-rendered cutscenes."),
     new settings_ui::Setting{
         .value_type = settings_ui::SettingValueType::BUTTON,
         .label = "Reset All",
@@ -165,6 +160,7 @@ settings_ui::Settings settings = {
         .on_change = []() { settings_ui::ResetSettings(); },
     },
 
+    SectionHeader(TONE_MAPPING_SECTION, "Display range and brightness."),
     new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
         .binding = &shader_injection.peak_white_nits,
@@ -174,6 +170,18 @@ settings_ui::Settings settings = {
         .tooltip = "Sets the value of peak white in nits. Reset restores the peak Windows reports for this display.",
         .min = 48.f,
         .max = 4000.f,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapShoulderStrength",
+        .binding = &shader_injection.tone_map_shoulder_strength,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shoulder Strength",
+        .section = TONE_MAPPING_SECTION,
+        .tooltip = "How strongly highlights above paper white are compressed toward peak brightness. 1 stays closest to the original brightness; higher values compress earlier for a softer, flatter top end.",
+        .min = 1.f,
+        .max = 3.f,
+        .format = "%.2f",
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
@@ -205,6 +213,7 @@ settings_ui::Settings settings = {
         .tooltip = "Emulates a display EOTF",
         .labels = {"sRGB", "2.2", "2.4"},
     },
+    SectionHeader(HUE_CORRECTION_SECTION, "Keeps bright colors from shifting or blowing out."),
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueProcessor",
         .binding = &shader_injection.hue_processor,
@@ -235,6 +244,7 @@ settings_ui::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
     },
+    SectionHeader(COLOR_GRADING_SECTION, "Exposure, contrast and color."),
     new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",
         .binding = &shader_injection.grade_exposure,
@@ -300,6 +310,7 @@ settings_ui::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
+    SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
     new renodx::utils::settings::Setting{
         .key = "BloomDiffusionBlend",
         .binding = &shader_injection.bloom_linear,
@@ -340,6 +351,7 @@ settings_ui::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
     },
+    SectionHeader(FMV_SECTION, "Pre-rendered cutscenes."),
     new renodx::utils::settings::Setting{
         .key = "FMVUpscaling",
         .binding = &shader_injection.fmv_upscaling,

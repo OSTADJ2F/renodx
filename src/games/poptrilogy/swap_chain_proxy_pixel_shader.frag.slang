@@ -59,7 +59,7 @@ float4 main(float4 vpos: SV_POSITION, float2 uv: TEXCOORD0)
     }
     [branch]
     if (peak_ratio > 1.f) {
-      linear_color = renodx::tonemap::c_infinity_rolloff::MaxChannel(linear_color, peak_ratio, 1.f, 1.5f);
+      linear_color = renodx::tonemap::c_infinity_rolloff::MaxChannel(linear_color, peak_ratio, 1.f, shader_injection.tone_map_shoulder_strength);
     }
     outputColor.xyz = renodx::draw::EncodeColor(linear_color, config.swap_chain_decoding);
   }

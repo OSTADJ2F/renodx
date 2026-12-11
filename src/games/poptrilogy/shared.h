@@ -38,6 +38,8 @@ struct ShaderInjectData {
   float grade_saturation;
   float grade_highlight_saturation;
   float grade_flare;
+  // C-Infinity rolloff compression strength (1 = default curve).
+  float tone_map_shoulder_strength;
 };
 
 #ifndef __cplusplus
