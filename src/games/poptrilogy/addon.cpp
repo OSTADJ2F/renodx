@@ -250,6 +250,8 @@ renodx::utils::settings::Settings settings = {
 constexpr uint32_t POST_SHADER_HASH = 0x9C2679E4;
 constexpr uint32_t WORLD_SHADER_HASH = 0xDB4F6008;
 constexpr uint32_t WORLD_VERTEX_SHADER_HASH = 0xB9A284FF;
+constexpr uint32_t LIGHTING_VERTEX_SHADER_HASH = 0xAED49C1D;
+constexpr uint32_t LIGHTING_SHADER_HASH = 0xB1DDAF1C;
 constexpr uint32_t UI_SHADER_HASH = 0xC9A88EE9;
 constexpr uint32_t FMV_SHADER_HASH = 0x7E8DE71E;
 
@@ -474,6 +476,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         ApplyHudFlag(cmd_list);
         LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
         PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::vertex_shader, "world VS 0xB9A284FF");
+        return true;
+      };
+      custom_shaders.at(LIGHTING_VERTEX_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        ApplyHudFlag(cmd_list);
+        LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::vertex_shader, "lighting VS 0xAED49C1D");
+        PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::vertex_shader, "lighting VS 0xAED49C1D");
+        return true;
+      };
+      custom_shaders.at(LIGHTING_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
+        ApplyHudFlag(cmd_list);
+        LogInjectionLayout(cmd_list, reshade::api::pipeline_stage::pixel_shader, "lighting PS 0xB1DDAF1C");
+        PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "lighting PS 0xB1DDAF1C");
         return true;
       };
       custom_shaders.at(UI_SHADER_HASH).on_draw = [](reshade::api::command_list* cmd_list) {
