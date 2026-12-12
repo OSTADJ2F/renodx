@@ -45,6 +45,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
 ShaderInjectData shader_injection;
 
+float ambient_occlusion_mode = 1.f;
+
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
 constexpr const char* HUE_CORRECTION_SECTION = "Hue Correction";
 constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
@@ -312,6 +314,17 @@ settings_ui::Settings settings = {
     },
     SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
     new renodx::utils::settings::Setting{
+        .key = "AmbientOcclusionMode",
+        .binding = &ambient_occlusion_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Ambient Occlusion",
+        .section = EFFECTS_SECTION,
+        .tooltip = "Replaces OpenJade's GTAO with CORTAO (Circular Occluder Ray-Traced AO by Daniel Isheden, MIT). Only applies when OpenJade's ambient occlusion setting is GTAO.",
+        .labels = {"OpenJade GTAO", "CORTAO"},
+    },
+    new renodx::utils::settings::Setting{
         .key = "BloomDiffusionBlend",
         .binding = &shader_injection.bloom_linear,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -405,6 +418,7 @@ constexpr uint32_t LIGHTING_VERTEX_SHADER_HASH = 0xAED49C1D;
 constexpr uint32_t LIGHTING_SHADER_HASH = 0xB1DDAF1C;
 constexpr uint32_t UI_SHADER_HASH = 0xC9A88EE9;
 constexpr uint32_t FMV_SHADER_HASH = 0x7E8DE71E;
+constexpr uint32_t AMBIENT_OCCLUSION_SHADER_HASH = 0x7392B56B;
 
 // Logs each injected pipeline layout once so the first launch shows the push offset the GLSL must match.
 void LogInjectionLayout(reshade::api::command_list* cmd_list, reshade::api::pipeline_stage stage, const char* name) {
@@ -671,6 +685,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         PushInjectionExplicit(cmd_list, reshade::api::pipeline_stage::pixel_shader, "FMV PS 0x7E8DE71E");
         return true;
       };
+
+      custom_shaders.at(AMBIENT_OCCLUSION_SHADER_HASH).on_replace = [](reshade::api::command_list*) { return ambient_occlusion_mode >= 1.f; };
 
       reshade::register_event<reshade::addon_event::present>(OnPresent);
       reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
