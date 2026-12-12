@@ -178,8 +178,8 @@ settings_ui::Settings settings = {
         .can_reset = true,
         .label = "Shoulder Strength",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "How strongly highlights above paper white are compressed toward peak brightness. 1 stays closest to the original brightness; higher values compress earlier for a softer, flatter top end.",
-        .min = 1.f,
+        .tooltip = "How strongly highlights above paper white are compressed toward peak brightness. Lower values stay closer to the original brightness; higher values compress earlier for a softer, flatter top end.",
+        .min = 0.6f,
         .max = 3.f,
         .format = "%.2f",
     },
@@ -618,6 +618,23 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                 .depth = renodx::utils::resource::ResourceUpgradeInfo::ANY,
             },
             .usage_include = reshade::api::resource_usage::render_target,
+        });
+      }
+
+      // FSR (FidelityFX runtime) upscaled output: a storage (UAV) image, so the render_target rule above misses it. Upgrade in place
+      // (no view cloning) so the compute write and the composite read both use the same RGBA16F resource.
+      for (const auto old_format : {reshade::api::format::r8g8b8a8_unorm, reshade::api::format::r8g8b8a8_typeless,
+                                    reshade::api::format::b8g8r8a8_unorm, reshade::api::format::b8g8r8a8_typeless}) {
+        renodx::mods::swapchain::resource_upgrade_infos.push_back({
+            .old_format = old_format,
+            .new_format = reshade::api::format::r16g16b16a16_float,
+            .dimensions = {
+                .width = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+                .height = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+                .depth = renodx::utils::resource::ResourceUpgradeInfo::ANY,
+            },
+            .usage_include = reshade::api::resource_usage::unordered_access,
+            .usage_exclude = reshade::api::resource_usage::render_target,
         });
       }
 
