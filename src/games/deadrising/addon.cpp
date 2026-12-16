@@ -31,6 +31,7 @@
 #include "../../utils/swapchain.hpp"
 #include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
+#include "./upscale_mip_bias.hpp"
 #include "./upscale_patch.hpp"
 #include "./upscale_post.hpp"
 #include "./mv_capture.hpp"
@@ -135,9 +136,11 @@ float shadow_resolution = 1.f;
 float dynamic_quality = 1.f;
 float lens_flares = 0.f;
 float mv_palette_lines = 0.f;
-float motion_vectors = 0.f;
 float texture_sharpness = 1.f;
 float msaa_resolve = 1.f;
+float upscaler = 0.f;
+float upscale_quality = 0.f;
+float upscale_sharpness = 0.5f;
 
 // Section titles, in panel order.
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
@@ -145,11 +148,25 @@ constexpr const char* COLOR_GRADING_SECTION = "PRISM Grading";
 constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
 constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
+constexpr const char* UPSCALING_SECTION = "Upscaling";
 constexpr const char* ADVANCED_SECTION = "Advanced";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 7> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 8> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, UPSCALING_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
+
+constexpr float UPSCALER_OFF = 0.f;
+constexpr float UPSCALER_DLSS_CHOICE = 1.f;
+constexpr float UPSCALER_FSR_CHOICE = 2.f;
+// True only when the selected upscaler can actually run.
+inline bool UpscalerWorks() {
+  if (upscaler == UPSCALER_DLSS_CHOICE) return deadrising_upscale::DlssAvailable(nullptr);
+  if (upscaler == UPSCALER_FSR_CHOICE) return deadrising_upscale::Fsr2Available(nullptr);
+  return false;
+}
+
+// Scaling ratio (screen / render) per Quality label.
+constexpr std::array<float, 5> UPSCALE_RATIOS = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
 
 // Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
 // section is drawn: the first call seeds ImGui's state storage, later calls write changes back.
@@ -687,6 +704,66 @@ settings_ui::Settings settings = {
         .labels = {"Game", "Smooth"},
     },
 
+    // Upscaling
+    SectionHeader(UPSCALING_SECTION, "Renders the 3D scene at a lower resolution and upscales it."),
+    new settings_ui::Setting{
+        .key = "Upscaler",
+        .binding = &upscaler,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Upscaler",
+        .section = UPSCALING_SECTION,
+        .tooltip = "DLSS needs an NVIDIA RTX GPU, nvngx_dlss.dll next to the game executable. FSR 2.2.1 runs on any GPU with Direct3D 11 feature level 11_0. Motion vectors turn on automatically while an upscaler is selected. If it cannot run, the reason is shown below and the picture stays unscaled.\n"
+                   "Default: Off",
+        .labels = {"Off", "DLSS", "FSR 2.2.1"},
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "##Upscaler status",
+        .section = UPSCALING_SECTION,
+        .on_draw = []() {
+          std::string reason;
+          if (upscaler == UPSCALER_DLSS_CHOICE && !deadrising_upscale::DlssAvailable(&reason)) {
+            ImGui::TextColored(ImVec4(1.f, 0.45f, 0.35f, 1.f), "DLSS unavailable: %s", reason.c_str());
+          } else if (upscaler == UPSCALER_FSR_CHOICE && !deadrising_upscale::Fsr2Available(&reason)) {
+            ImGui::TextColored(ImVec4(1.f, 0.45f, 0.35f, 1.f), "FSR 2.2.1 unavailable: %s", reason.c_str());
+          }
+          return false;
+        },
+        .is_visible = []() { return upscaler != UPSCALER_OFF; },
+    },
+    new settings_ui::Setting{
+        .key = "UpscaleQuality",
+        .binding = &upscale_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Quality",
+        .section = UPSCALING_SECTION,
+        .tooltip = "Render resolution as a fraction of the screen (ratio = screen / render).\n"
+                   "Native AA renders at full resolution.\n"
+                   "Default: Native AA",
+        .labels = {"Native AA (1.0x)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2.0x)", "Ultra Performance (3.0x)"},
+        .is_enabled = UpscalerWorks,
+        .is_visible = []() { return upscaler != UPSCALER_OFF; },
+    },
+    new settings_ui::Setting{
+        .key = "UpscaleSharpness",
+        .binding = &upscale_sharpness,
+        .default_value = 0.5f,
+        .can_reset = true,
+        .label = "Sharpness",
+        .section = UPSCALING_SECTION,
+        .tooltip = "Sharpening strength (RCAS) of the FSR upscaler. DLSS has no sharpening.\n"
+                   "Default: 0.5",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = UpscalerWorks,
+        .is_visible = []() { return upscaler == UPSCALER_FSR_CHOICE; },
+    },
+
     // Advanced
     SectionHeader(ADVANCED_SECTION, "Diagnostics."),
     new settings_ui::Setting{
@@ -698,27 +775,10 @@ settings_ui::Settings settings = {
     },
     new settings_ui::Setting{
         .value_type = settings_ui::SettingValueType::BUTTON,
-        .label = "Apply render scale",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Test only. Re-reads UpscaleTestScale from ReShade.ini and makes the engine rebuild its scene targets at that size. Needs UpscaleTestScale set at launch.",
-        .on_change = []() { deadrising_upscale::ApplyRenderScale(UI_CONFIG_SECTION); },
-    },
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::BUTTON,
         .label = "Capture MV pairs",
         .section = ADVANCED_SECTION,
-        .tooltip = "Needs Motion Vectors On. Starts 1.5 s after the click (close the overlay and act): captures 4 frame pairs 0.75 s apart to re\\velocity\\runtime\\pair<k>_*.bin and pair<k>.json for validate_mv.py.",
+        .tooltip = "Needs an upscaler or Motion Vectors View active. Starts 1.5 s after the click (close the overlay and act): captures 4 frame pairs 0.75 s apart to re\\velocity\\runtime\\pair<k>_*.bin and pair<k>.json for validate_mv.py.",
         .on_change = []() { deadrising_mv::RequestPairCapture(); },
-    },
-    new settings_ui::Setting{
-        .key = "MotionVectors",
-        .binding = &motion_vectors,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Motion Vectors",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Captures per-object previous-frame data and writes a motion vector target for later temporal features. Off costs nothing.",
-        .labels = {"Off", "On"},
     },
     new settings_ui::Setting{
         .key = "MvView",
@@ -727,7 +787,7 @@ settings_ui::Settings settings = {
         .default_value = 0.f,
         .label = "Motion Vectors View",
         .section = ADVANCED_SECTION,
-        .tooltip = "Shows the final motion vectors instead of the picture (drawn at the final copy). Needs Motion Vectors On.\n"
+        .tooltip = "Shows the final motion vectors instead of the picture (drawn at the final copy). Motion vectors are captured while this view is not Off.\n"
                    "Vectors: red and green are the motion (0.01 of the screen is full scale, mid grey is still), blue is its length.\n"
                    "Magnitude: grey, 2 pixels of motion is white.",
         .labels = {"Off", "Vectors", "Magnitude"},
@@ -809,6 +869,7 @@ constexpr float MAX_ANISOTROPY = 16.f;
 bool logged_anisotropy = false;
 
 bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& desc) {
+  if (deadrising_upscale::internal::creating_mip_clone) return false;
   const bool force_aniso = (force_anisotropy == 1.f);
   const float mip_lod_bias = -0.5f * texture_sharpness;
   if (!force_aniso && mip_lod_bias == 0.f) return false;
@@ -1027,6 +1088,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
   deadrising_mv::OnFillDestroyDevice(device);
+  deadrising_upscale::OnMipBiasDestroyDevice(device);
   deadrising_upscale::OnUpscaleDestroyDevice(device);
   deadrising_mv::OnPairsDestroyDevice(device);
   deadrising_mv::OnDestroyDevice(device);
@@ -1040,13 +1102,32 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
-  // Setting values load without a change callback, so the switch is applied here.
-  static float applied_motion_vectors = 0.f;
-  if (std::exchange(applied_motion_vectors, motion_vectors) != motion_vectors) {
-    deadrising_mv::SetEnabled(motion_vectors == 1.f);
-  }
   deadrising_mv::NoteBackBuffer(swapchain);
   deadrising_mv::OnPresent();
+  // The upscaler settings also load without a change callback; only the effective mode and ratio matter. An upscaler counts only while it is
+  // available (DLSS and FSR 2.2.1 are probed once here), so one that cannot run acts as Off: no scaling, jitter or motion vectors.
+  deadrising_upscale::ProbeDlss(swapchain->get_device());
+  deadrising_upscale::ProbeFsr2(swapchain->get_device());
+  static std::pair<uint32_t, float> applied_upscale = {0, 1.f};
+  const uint32_t upscale_mode = (UpscalerWorks() ? static_cast<uint32_t>(upscaler) : 0u);  // 0 off, 1 DLSS, 2 FSR 2.2.1: the setting values match deadrising_upscale::internal::UPSCALER_*
+  deadrising_upscale::internal::upscale_sharpness_value.store(upscale_sharpness, std::memory_order_relaxed);
+  deadrising_upscale::ReleaseInactiveUpscalers(upscale_mode);
+  // Motion vectors run while an upscaler is active or the debug view is shown. Setting values load without a change callback, so the switch is applied here.
+  static bool applied_motion_vectors = false;
+  const bool wanted_motion_vectors = upscale_mode != 0 || mv_view != 0.f;
+  if (std::exchange(applied_motion_vectors, wanted_motion_vectors) != wanted_motion_vectors) {
+    deadrising_mv::SetEnabled(wanted_motion_vectors);
+  }
+  const std::pair<uint32_t, float> wanted_upscale = {upscale_mode, UPSCALE_RATIOS[std::clamp(static_cast<size_t>(upscale_quality), size_t{0}, UPSCALE_RATIOS.size() - 1)]};
+  if (upscale_mode == 0) {
+    if (applied_upscale.first != 0) {
+      applied_upscale = {0, 1.f};
+      deadrising_upscale::Configure(0, 1.f);
+    }
+  } else if (applied_upscale != wanted_upscale) {
+    applied_upscale = wanted_upscale;
+    deadrising_upscale::Configure(wanted_upscale.first, wanted_upscale.second);
+  }
   deadrising_upscale::OnPresent();
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
@@ -1105,6 +1186,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
+      reshade::register_event<reshade::addon_event::init_sampler>(deadrising_upscale::OnInitSampler);
+      reshade::register_event<reshade::addon_event::destroy_sampler>(deadrising_upscale::OnDestroySampler);
+      reshade::register_event<reshade::addon_event::push_descriptors>(deadrising_upscale::OnMipBiasPushDescriptors);
       reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::register_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
@@ -1189,6 +1273,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
+      reshade::unregister_event<reshade::addon_event::init_sampler>(deadrising_upscale::OnInitSampler);
+      reshade::unregister_event<reshade::addon_event::destroy_sampler>(deadrising_upscale::OnDestroySampler);
+      reshade::unregister_event<reshade::addon_event::push_descriptors>(deadrising_upscale::OnMipBiasPushDescriptors);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::unregister_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
@@ -1209,11 +1296,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     if (mv_shaders_at_load == 0) {
       reshade::log::message(reshade::log::level::info,
                             "deadrising: mv MvShadersAtLoad=0: the motion vector VS replacements are not registered; the PS still declare TEXCOORD14/15 inputs, which stay unmatched");
-    }
-    // Ini-only render-size test: UpscaleTestScale=0.75 under [renodx-deadrising-ui] renders the 3D scene at 75% of the screen size (no upscaler yet).
-    const float upscale_test_ratio = deadrising_upscale::RatioFromConfig(UI_CONFIG_SECTION);
-    if (upscale_test_ratio > 0.f) {
-      deadrising_upscale::InstallSizePatches(upscale_test_ratio);
     }
     const std::span<const StaticShader> mv_vs_tables = (mv_shaders_at_load != 0 ? std::span<const StaticShader>(MV_VS_ALIASES) : std::span<const StaticShader>());
     for (const auto& table : {mv_vs_tables, std::span<const StaticShader>(GENERATED_SHADERS)}) {

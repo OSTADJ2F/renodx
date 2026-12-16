@@ -22,6 +22,7 @@
 
 #include "../../utils/pipeline.hpp"
 #include "./exe_patches.hpp"
+#include "./fsr2/ffx_fsr2.h"
 #include "./mv_capture.hpp"
 
 // Render-size scaling of the 3D scene (DeadRising.exe, x64, ImageBase 0x140000000), done on the render thread in ReShade events. Evidence:
@@ -57,8 +58,10 @@ constexpr uint32_t MAX_EVIDENCE_LOGS = 300;
 constexpr uint32_t MAX_VIEWPORT_LOGS = 200;
 constexpr uint32_t MAX_STACK_FRAMES = 32;
 constexpr uint32_t EXE_STACK_FRAMES_LOGGED = 3;
-constexpr float MIN_TEST_SCALE = 0.25f;
-constexpr const char* TEST_SCALE_KEY = "UpscaleTestScale";
+constexpr uint32_t UPSCALER_DLSS = 1;
+constexpr uint32_t UPSCALER_FSR2 = 2;
+constexpr uint32_t BASE_JITTER_PHASES = 8;  // DLSS Programming Guide 3.7.1.1: base phase count 8, scaled by (target / render)^2
+constexpr float JITTER_CENTER = 0.5f;       // Halton(2,3) - 0.5 stays inside +-0.5 render pixels (guide 3.7.3)
 
 enum class Phase : uint8_t { kScene, kPost };
 
@@ -86,6 +89,8 @@ struct RenderThreadState {
   uint32_t c47_seen_count = 0;
   bool viewport_event_logged = false;
   bool c47_patch_logged = false;
+  float applied_jitter_x = 0.f;  // the jitter of the last scaled scene viewport, in render pixels (what the upscaler is told)
+  float applied_jitter_y = 0.f;
 };
 
 inline std::atomic<bool> scaling_active = false;
@@ -104,6 +109,14 @@ inline RenderThreadState render_state;
 inline thread_local bool rebinding_viewport = false;
 inline std::atomic<uint32_t> presents = 0;
 inline std::atomic<uint32_t> evidence_logs = 0;
+inline std::atomic<uint32_t> upscaler_mode = 0;   // 0 off, UPSCALER_DLSS, UPSCALER_FSR2; set by Configure
+inline std::atomic<bool> dlss_unavailable = false;  // set by upscale_dlss.hpp when DLSS cannot run (no jitter then)
+inline std::atomic<bool> fsr2_unavailable = false;  // set by upscale_fsr2.hpp when FSR 2.2.1 cannot run (no jitter then)
+inline std::atomic<float> upscale_sharpness_value = 0.f;  // FSR RCAS strength 0..1, set every present from the setting
+inline std::atomic<float> jitter_x = 0.f;           // this frame's jitter in render pixels, +x right, +y down (like the motion vectors)
+inline std::atomic<float> jitter_y = 0.f;
+inline std::atomic<uint32_t> jitter_index = 0;
+inline std::atomic<uint32_t> jitter_logged_mode = 0;  // the upscaler mode whose jitter setup was last logged
 
 inline void Log(reshade::log::level level, const std::string& text) {
   reshade::log::message(level, ("deadrising: upscale " + text).c_str());
@@ -168,6 +181,33 @@ inline RenderSize CurrentRenderSize() {
 
 namespace internal {
 
+// Radical inverse of `index` in `base` (Halton sequence, index starting at 1).
+inline float Halton(uint32_t index, uint32_t base) {
+  float result = 0.f;
+  float fraction = 1.f;
+  while (index > 0) {
+    fraction /= static_cast<float>(base);
+    result += fraction * static_cast<float>(index % base);
+    index /= base;
+  }
+  return result;
+}
+
+// DLSS Programming Guide 3.7.1.1: Total Phases = Base Phase Count * (Target Resolution / Render Resolution)^2 (32 at 2.0x, 18 at 1.5x, 72 at 3.0x).
+inline uint32_t JitterPhaseCount() {
+  const RenderSize screen = CurrentScreenSize();
+  const RenderSize render = CurrentRenderSize();
+  if (render.width == 0) return BASE_JITTER_PHASES;
+  const double scale = static_cast<double>(screen.width) / static_cast<double>(render.width);
+  return std::max(1u, static_cast<uint32_t>(std::lround(BASE_JITTER_PHASES * scale * scale)));
+}
+
+inline bool JitterWanted() {
+  if (!scaling_active.load(std::memory_order_relaxed)) return false;
+  const uint32_t mode = upscaler_mode.load(std::memory_order_relaxed);
+  return (mode == UPSCALER_DLSS && !dlss_unavailable.load(std::memory_order_relaxed)) || (mode == UPSCALER_FSR2 && !fsr2_unavailable.load(std::memory_order_relaxed));
+}
+
 inline bool IsFullScreen(const reshade::api::viewport& viewport, const RenderSize& screen) {
   return viewport.x == 0.f && viewport.y == 0.f && viewport.width == static_cast<float>(screen.width) && viewport.height == static_cast<float>(screen.height);
 }
@@ -183,9 +223,13 @@ inline void RebindViewport(reshade::api::command_list* cmd_list, const reshade::
   render_state.scaled_bound = scaled;
 }
 
+// Scene viewport {jitter, R}. The jitter is the sub-pixel camera offset of DLSS Programming Guide 3.7.2, applied as a viewport shift: +x moves
+// the image right, +y down, matching the sign the upscaler is told (3.7.3: same coordinate system as the motion vectors).
 inline reshade::api::viewport ScaledViewport(const reshade::api::viewport& source) {
   const RenderSize render = CurrentRenderSize();
-  return {.x = 0.f, .y = 0.f, .width = static_cast<float>(render.width), .height = static_cast<float>(render.height), .min_depth = source.min_depth, .max_depth = source.max_depth};
+  render_state.applied_jitter_x = jitter_x.load(std::memory_order_relaxed);
+  render_state.applied_jitter_y = jitter_y.load(std::memory_order_relaxed);
+  return {.x = render_state.applied_jitter_x, .y = render_state.applied_jitter_y, .width = static_cast<float>(render.width), .height = static_cast<float>(render.height), .min_depth = source.min_depth, .max_depth = source.max_depth};
 }
 
 }  // namespace internal
@@ -344,44 +388,16 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   }
 }
 
-// Scene size as a fraction of the screen from ReShade.ini [section] UpscaleTestScale (0.75 = 1920x1080 on 2560x1440), returned as
-// the ratio screen / render. Returns 0 when the key is absent or not positive.
-inline float RatioFromConfig(const char* config_section) {
-  float test_scale = 0.f;
-  if (!reshade::get_config_value(nullptr, config_section, internal::TEST_SCALE_KEY, test_scale) || !(test_scale > 0.f)) return 0.f;
-  return 1.f / std::clamp(test_scale, internal::MIN_TEST_SCALE, 1.f);
-}
-
-// Enables scaling (nothing is hooked or patched in the exe; the ReShade event handlers do the work). Always succeeds.
-inline bool InstallSizePatches(float requested_ratio) {
+// Applies the Upscaler / Quality settings live. `mode` is 0 (off), UPSCALER_DLSS or UPSCALER_FSR2, `new_ratio` is screen / render. Off clears scaling_active, which
+// returns every handler to its untouched path. The handlers read the ratio on their next call, so nothing else is needed.
+inline void Configure(uint32_t mode, float new_ratio) {
   using namespace internal;
-  if (scaling_active.load()) return true;
-  ratio.store(requested_ratio);
-  scaling_active.store(true);
-  Log(reshade::log::level::info,
-      std::format("render-thread viewport scaling enabled (bind_viewports + draw rebind, c47 patch at unmap, phase flip at PS {:#010x}); ratio {:.4f}; no exe bytes patched, no hooks",
-                  DEPTH_RESOLVE_PS_HASH, requested_ratio));
-  return true;
-}
-
-// Button action: re-reads UpscaleTestScale. The event handlers read the ratio on their next call, so nothing else is needed.
-inline void ApplyRenderScale(const char* config_section) {
-  using namespace internal;
-  if (!scaling_active.load()) {
-    Log(reshade::log::level::warning, "Apply render scale ignored: scaling is enabled at launch only (set UpscaleTestScale and restart)");
-    return;
-  }
-  float new_ratio = RatioFromConfig(config_section);
-  if (new_ratio == 0.f) {
-    Log(reshade::log::level::warning, "UpscaleTestScale absent or not positive: using ratio 1.0 (R = screen size)");
-    new_ratio = 1.f;
-  }
-  ratio.store(new_ratio);
-  const RenderSize screen = CurrentScreenSize();
+  const bool active = mode != 0;
+  upscaler_mode.store(mode);
+  ratio.store(active ? new_ratio : 1.f);
+  scaling_active.store(active);
   const RenderSize render = CurrentRenderSize();
-  Log(reshade::log::level::info,
-      std::format("render scale applied: ratio {:.4f}, R {}x{}; targets stay at the screen size {}x{} (no rebuild); the next scene viewports use R", new_ratio, render.width,
-                  render.height, screen.width, screen.height));
+  Log(reshade::log::level::info, std::format("settings applied: upscaler {}, mode {}, ratio {:.4f}, R {}x{}", (mode == UPSCALER_FSR2 ? "FSR 2.2.1" : (active ? "DLSS" : "Off")), (active ? "scaling" : "inactive"), ratio.load(), render.width, render.height));
 }
 
 // Present: starts the scene phase and logs the per-frame summary (presents 1..120, then every 600th, max 150 lines).
@@ -390,6 +406,34 @@ inline void OnPresent() {
   const uint32_t present = presents.fetch_add(1, std::memory_order_relaxed) + 1;
   phase.store(Phase::kScene, std::memory_order_relaxed);
   if (!scaling_active.load(std::memory_order_relaxed)) return;
+  if (JitterWanted()) {
+    const uint32_t jitter_mode = upscaler_mode.load(std::memory_order_relaxed);
+    const bool fsr2 = jitter_mode == UPSCALER_FSR2;
+    uint32_t phases = 0;
+    uint32_t index = jitter_index.fetch_add(1, std::memory_order_relaxed);
+    if (fsr2) {
+      // FSR2 guide "Camera jitter": phase count and Halton(2,3) offset from the API, in unit pixel space, +x right and +y down (the guide's projection offset is
+      // x = +2 jx / w, y = -2 jy / h with NDC y up, so a positive jy moves the image down: the same direction as the viewport shift applied here).
+      phases = static_cast<uint32_t>(std::max(1, ffxFsr2GetJitterPhaseCount(static_cast<int32_t>(CurrentRenderSize().width), static_cast<int32_t>(CurrentScreenSize().width))));
+      float offset_x = 0.f;
+      float offset_y = 0.f;
+      ffxFsr2GetJitterOffset(&offset_x, &offset_y, static_cast<int32_t>(index % phases), static_cast<int32_t>(phases));
+      jitter_x.store(offset_x, std::memory_order_relaxed);
+      jitter_y.store(offset_y, std::memory_order_relaxed);
+    } else {
+      phases = JitterPhaseCount();
+      index = index % phases + 1;
+      jitter_x.store(Halton(index, 2) - JITTER_CENTER, std::memory_order_relaxed);
+      jitter_y.store(Halton(index, 3) - JITTER_CENTER, std::memory_order_relaxed);
+    }
+    if (jitter_logged_mode.exchange(jitter_mode) != jitter_mode) {
+      Log(reshade::log::level::info, std::format("jitter enabled ({}): Halton(2,3) - 0.5, {} phases ({}), applied as a scene viewport offset in render pixels", (fsr2 ? "FSR 2.2.1" : "DLSS"), phases,
+                                                (fsr2 ? "ffxFsr2GetJitterPhaseCount" : "8 * (S/R)^2")));
+    }
+  } else {
+    jitter_x.store(0.f, std::memory_order_relaxed);
+    jitter_y.store(0.f, std::memory_order_relaxed);
+  }
   const uint32_t scaled = viewports_scaled.exchange(0);
   const uint32_t rebinds = rebinds_at_draw.exchange(0);
   const uint32_t post_full = full_screen_passed_post.exchange(0);

@@ -17,6 +17,8 @@
 
 #include "../../utils/render.hpp"
 #include "./mv_targets.hpp"
+#include "./upscale_dlss.hpp"
+#include "./upscale_fsr2.hpp"
 #include "./upscale_patch.hpp"
 
 // Placeholder upscale at the depth resolve draw (PS 0x074A7CBC), right after the MV fill. With viewport-only scaling the 3D scene sits in
@@ -142,7 +144,11 @@ inline void RunUpscale(reshade::api::command_list* cmd_list) {
     return;
   }
   const RenderSize screen = CurrentScreenSize();
-  if (CurrentRenderSize() == screen) {
+  const uint32_t mode = upscaler_mode.load(std::memory_order_relaxed);
+  const bool dlss_wanted = mode == UPSCALER_DLSS && DlssAvailable(nullptr);
+  const bool fsr2_wanted = mode == UPSCALER_FSR2 && Fsr2Available(nullptr);
+  const bool stretch = CurrentRenderSize() != screen;
+  if (!stretch && !dlss_wanted && !fsr2_wanted) {
     LogSkip(SkipReason::kUnscaled);
     return;
   }
@@ -193,8 +199,12 @@ inline void RunUpscale(reshade::api::command_list* cmd_list) {
   context->RSGetState(&rasterizer_state);
   context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
 
-  const bool color_done = UpscaleResource(cmd_list, &color_target, color_rtv, __upscale_blit, "scene color");
-  const bool depth_done = UpscaleResource(cmd_list, &depth_target, depth_rtv, __upscale_depth, "depth");
+  // DLSS and FSR 2.2.1 read the unstretched color and depth and replace the color stretch; the depth keeps the nearest stretch (Native AA stretches nothing).
+  const reshade::api::resource color_resource = device->get_resource_from_view(color_rtv);
+  const reshade::api::resource depth_resource = device->get_resource_from_view(depth_rtv);
+  bool color_done = (dlss_wanted && RunDlss(cmd_list, color_resource, depth_resource)) || (fsr2_wanted && RunFsr2(cmd_list, color_resource, depth_resource));
+  if (!color_done && stretch) color_done = UpscaleResource(cmd_list, &color_target, color_rtv, __upscale_blit, "scene color");
+  const bool depth_done = !stretch || UpscaleResource(cmd_list, &depth_target, depth_rtv, __upscale_depth, "depth");
 
   context->OMSetBlendState(blend_state, blend_factor.data(), sample_mask);
   context->OMSetDepthStencilState(depth_stencil_state, stencil_ref);
@@ -203,7 +213,7 @@ inline void RunUpscale(reshade::api::command_list* cmd_list) {
   if (depth_stencil_state != nullptr) depth_stencil_state->Release();
   if (rasterizer_state != nullptr) rasterizer_state->Release();
 
-  if (!color_done || !depth_done) {
+  if ((!color_done && stretch) || !depth_done) {
     LogSkip(SkipReason::kFailed);
     return;
   }
@@ -215,10 +225,22 @@ inline void RunUpscale(reshade::api::command_list* cmd_list) {
   }
 }
 
+// Releases the backends that are not the active one (live switching DLSS <-> FSR 2.2.1 <-> Off): the DLSS feature and the FSR context with their output
+// textures are destroyed the first present after the switch. `mode` is the effective upscaler mode (0, UPSCALER_DLSS, UPSCALER_FSR2).
+inline void ReleaseInactiveUpscalers(uint32_t mode) {
+  if (mode != internal::UPSCALER_DLSS && internal::dlss.feature != nullptr) {
+    internal::ReleaseDlssFeature();
+    internal::Log(reshade::log::level::info, "DLSS feature released (upscaler switched away)");
+  }
+  if (mode != internal::UPSCALER_FSR2) internal::DestroyFsr2Context("upscaler switched away");
+}
+
 inline void OnUpscaleDestroyDevice(reshade::api::device* device) {
   for (internal::UpscaleTarget* target : {&internal::color_target, &internal::depth_target}) {
     if (target->device == device) internal::DestroyUpscaleTarget(target);
   }
+  OnDlssDestroyDevice(device);
+  OnFsr2DestroyDevice(device);
 }
 
 }  // namespace deadrising_upscale

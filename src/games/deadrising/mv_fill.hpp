@@ -258,8 +258,10 @@ inline bool RunFill(reshade::api::command_list* cmd_list) {
     std::copy_n(previous_camera, 16, fill.constants.begin() + 16);
   }
   fill.constants[32] = (reset ? 1.f : 0.f);
-  fill.constants[33] = static_cast<float>(fill.width);
-  fill.constants[34] = static_cast<float>(fill.height);
+  // With render scaling the scene (and its motion vectors) fill the top-left R rectangle: uv is relative to it, so the shader gets R (S when not scaling).
+  const deadrising_upscale::RenderSize render_size = deadrising_upscale::CurrentRenderSize();
+  fill.constants[33] = static_cast<float>(render_size.width);
+  fill.constants[34] = static_cast<float>(render_size.height);
   fill.constants[35] = (depth_ready ? 1.f : 0.f);
 
   // The pass restores the snapshot-tracked state itself; the fixed-function states are put back natively as well.
