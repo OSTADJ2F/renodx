@@ -94,7 +94,7 @@ float msaa_resolve = 1.f;
 
 // Section titles, in panel order.
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
-constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
+constexpr const char* COLOR_GRADING_SECTION = "PRISM Grading";
 constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
 constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
@@ -214,93 +214,15 @@ settings_ui::Settings settings = {
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        .default_value = 1.f,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = TONE_MAPPING_SECTION,
         .tooltip = "Sets the tone mapper type. Vanilla keeps the game's own tone mapping; the Gamma setting still applies.",
-        .labels = {"Vanilla", "None", "RenoDRT", "C Infinity"},
+        .labels = {"Vanilla", "PRISM"},
         .parse = [](float value) {
-          constexpr float SHADER_VALUES[] = {0.f, 1.f, 3.f, 4.f};  // RenoDRT stays 3; C Infinity is 4
-          return SHADER_VALUES[static_cast<int>(value)];
+          return value == 0.f ? 0.f : 5.f;  // PRISM is shader value 5; old saved indices 1-4 map to PRISM
         },
-    },
-    new settings_ui::Setting{
-        .key = "RenoDRTCurve",
-        .binding = &shader_injection.custom_renodrt_method,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "Curve",
-        .section = TONE_MAPPING_SECTION,
-        .tooltip = "Shape of the highlight roll-off. Neutwo is closest to the original look; Reinhard is softer; "
-                   "Hermite keeps highlights bright then flattens them; Daniele adds filmic contrast.",
-        .labels = {"Neutwo", "Reinhard", "Hermite", "Daniele"},
-        .parse = [](float value) {
-          constexpr float SHADER_VALUES[] = {3.f, 1.f, 2.f, 0.f};  // Neutwo, Reinhard, Hermite spline, Daniele
-          return SHADER_VALUES[static_cast<int>(value)];
-        },
-        .is_visible = []() { return shader_injection.tone_map_type == 3.f; },
-    },
-    new settings_ui::Setting{
-        .key = "CInfinityScaling",
-        .binding = &shader_injection.custom_cinf_scaling,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "Scaling",
-        .section = TONE_MAPPING_SECTION,
-        .tooltip = "Max Channel keeps hue and saturation and never exceeds peak brightness.\n"
-                   "Luminance is similar, but saturated highlights can exceed peak brightness.\n"
-                   "Per Channel desaturates highlights toward white, like the original clip.\n"
-                   "Applies to RenoDRT and C Infinity.",
-        .labels = {"Max Channel", "Luminance", "Per Channel"},
-        .is_visible = []() { return shader_injection.tone_map_type == 3.f || shader_injection.tone_map_type == 4.f; },
-    },
-    new settings_ui::Setting{
-        .key = "RenoDRTWhiteClip",
-        .binding = &shader_injection.custom_renodrt_white_clip,
-        .default_value = 100.f,
-        .can_reset = true,
-        .label = "White Clip",
-        .section = TONE_MAPPING_SECTION,
-        .tooltip = "Input brightness, in multiples of Game Brightness, that reaches peak.",
-        .min = 1.f,
-        .max = 100.f,
-        .is_visible = []() {
-          // Curve is Reinhard (1) or Neutwo (3) in shader values.
-          return shader_injection.tone_map_type == 3.f
-                 && (shader_injection.custom_renodrt_method == 1.f || shader_injection.custom_renodrt_method == 3.f);
-        },
-    },
-    new settings_ui::Setting{
-        .key = "CInfinityAnchor",
-        .binding = &shader_injection.custom_cinf_anchor,
-        .default_value = 100.f,
-        .can_reset = true,
-        .label = "Rolloff Start",
-        .section = TONE_MAPPING_SECTION,
-        .tooltip = "Brightness, relative to Game Brightness, where highlight compression begins.\n"
-                   "Lower keeps more detail in bright areas; higher keeps midtones and the original look.",
-        .min = 10.f,
-        .max = 100.f,
-        .format = "%.0f%%",
-        .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return shader_injection.tone_map_type == 4.f; },
-    },
-    new settings_ui::Setting{
-        .key = "CInfinityStrength",
-        .binding = &shader_injection.custom_cinf_strength,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Shoulder Strength",
-        .section = TONE_MAPPING_SECTION,
-        .tooltip = "How hard highlights are compressed toward peak. Lower is softer; values below about 0.7 can slightly exceed Peak Brightness.\n"
-                   "Default: 1.00",
-        .min = 0.6f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_visible = []() { return shader_injection.tone_map_type == 4.f; },
     },
     new settings_ui::Setting{
         .key = "ToneMapPeakNits",
@@ -312,7 +234,7 @@ settings_ui::Settings settings = {
         .tooltip = "Sets the value of peak white in nits.",
         .min = 48.f,
         .max = 4000.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
         .key = "ToneMapGameNits",
@@ -323,7 +245,7 @@ settings_ui::Settings settings = {
         .tooltip = "Sets the value of 100% white in nits.",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
         .key = "ToneMapUINits",
@@ -334,7 +256,7 @@ settings_ui::Settings settings = {
         .tooltip = "Sets the brightness of UI and HUD elements in nits.",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
         .key = "GammaMode",
@@ -348,94 +270,196 @@ settings_ui::Settings settings = {
     },
 
     // Color Grading
-    SectionHeader(COLOR_GRADING_SECTION, "Exposure, contrast and color."),
+    SectionHeader(COLOR_GRADING_SECTION, "Exposure, shoulder, contrast and color."),
     new settings_ui::Setting{
-        .key = "ColorGradeExposure",
-        .binding = &shader_injection.tone_map_exposure,
-        .default_value = 1.f,
-        .label = "Exposure",
+        .key = "PrismExposure",
+        .binding = &shader_injection.prism_exposure,
+        .default_value = 0.f,
+        .label = "Exposure (stops)",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Scales overall scene brightness.",
-        .max = 2.f,
+        .tooltip = "Scene exposure in stops; the input is multiplied by 2^value.",
+        .min = -10.f,
+        .max = 10.f,
         .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeHighlights",
-        .binding = &shader_injection.tone_map_highlights,
-        .default_value = 50.f,
-        .label = "Highlights",
+        .key = "PrismShoulder",
+        .binding = &shader_injection.prism_shoulder,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Prism shoulder",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Adjusts the brightness of highlights.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-        .parse = [](float value) { return value * 0.02f; },
+        .tooltip = "Highlight shoulder type.",
+        .labels = {"C∞ Reinhard-based", "C∞ rolloff"},
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeShadows",
-        .binding = &shader_injection.tone_map_shadows,
-        .default_value = 50.f,
-        .label = "Shadows",
+        .key = "PrismCompression",
+        .binding = &shader_injection.prism_compression,
+        .default_value = 5.f,
+        .label = "Compression",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Adjusts the brightness of shadows.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-        .parse = [](float value) { return value * 0.02f; },
+        .tooltip = "Rolloff compression strength (rolloff shoulder only).",
+        .min = 1.f,
+        .max = 5.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f && shader_injection.prism_shoulder == 1.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeContrast",
-        .binding = &shader_injection.tone_map_contrast,
-        .default_value = 50.f,
-        .label = "Contrast",
+        .key = "PrismWhiteClip",
+        .binding = &shader_injection.prism_white_clip,
+        .default_value = 100.f,
+        .label = "White clip",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Adjusts the separation between dark and bright areas.",
+        .tooltip = "White clip strength.",
+        .min = 1.f,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-        .parse = [](float value) { return value * 0.02f; },
+        .format = "%.0f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeSaturation",
-        .binding = &shader_injection.tone_map_saturation,
-        .default_value = 50.f,
+        .key = "PrismContrastMode",
+        .binding = &shader_injection.prism_contrast_mode,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Contrast mode",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Contrast function.",
+        .labels = {"Pow", "Anchored"},
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismSaturation",
+        .binding = &shader_injection.prism_saturation,
+        .default_value = 1.f,
         .label = "Saturation",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Adjusts overall color intensity.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-        .parse = [](float value) { return value * 0.02f; },
+        .tooltip = "Overall color intensity.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeHighlightSaturation",
-        .binding = &shader_injection.tone_map_highlight_saturation,
-        .default_value = 50.f,
-        .label = "Highlight Saturation",
+        .key = "PrismHighlightSaturation",
+        .binding = &shader_injection.prism_highlight_saturation,
+        .default_value = 1.f,
+        .label = "Highlight sat.",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Adds or removes highlight color.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
-        .parse = [](float value) { return value * 0.02f; },
+        .tooltip = "Color intensity in highlights.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeBlowout",
-        .binding = &shader_injection.tone_map_blowout,
+        .key = "PrismBlowout",
+        .binding = &shader_injection.prism_blowout,
         .default_value = 0.f,
-        .label = "Blowout",
+        .label = "Blowout / dechroma",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Controls highlight desaturation due to overexposure.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
-        .parse = [](float value) { return value * 0.01f; },
+        .tooltip = "Highlight desaturation from overexposure.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new settings_ui::Setting{
-        .key = "ColorGradeFlare",
-        .binding = &shader_injection.tone_map_flare,
-        .default_value = 0.f,
-        .label = "Flare",
+        .key = "PrismHighlightIntensity",
+        .binding = &shader_injection.prism_highlight_intensity,
+        .default_value = 1.f,
+        .label = "Highlight intensity",
         .section = COLOR_GRADING_SECTION,
-        .tooltip = "Flare/Glare Compensation.",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
-        .parse = [](float value) { return value * 0.02f; },
+        .tooltip = "Brightness of highlights.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismHighlightDefinition",
+        .binding = &shader_injection.prism_highlight_definition,
+        .default_value = 1.f,
+        .label = "Highlight definition",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Detail and separation within highlights.",
+        .min = 0.f,
+        .max = 2.5f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismContrast",
+        .binding = &shader_injection.prism_contrast,
+        .default_value = 1.075f,
+        .label = "Contrast",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Separation between dark and bright areas.",
+        .min = 0.f,
+        .max = 2.5f,
+        .format = "%.3f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismShadowSoftness",
+        .binding = &shader_injection.prism_shadow_softness,
+        .default_value = 0.56f,
+        .label = "Shadow softness",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Softness of the shadow roll-off.",
+        .min = 0.f,
+        .max = 2.5f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismShadowBrightness",
+        .binding = &shader_injection.prism_shadow_brightness,
+        .default_value = 0.72f,
+        .label = "Shadow brightness",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Brightness of shadows.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismDeepShadow",
+        .binding = &shader_injection.prism_deep_shadow,
+        .default_value = 0.f,
+        .label = "Deep shadow",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Lift or deepening of the darkest tones.",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.3f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismAnchorIn",
+        .binding = &shader_injection.prism_anchor_in,
+        .default_value = 0.18f,
+        .label = "Anchor in",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Input mid-gray anchor.",
+        .min = 0.01f,
+        .max = 1.f,
+        .format = "%.3f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "PrismAnchorOut",
+        .binding = &shader_injection.prism_anchor_out,
+        .default_value = 0.175f,
+        .label = "Anchor out",
+        .section = COLOR_GRADING_SECTION,
+        .tooltip = "Output mid-gray anchor.",
+        .min = 0.01f,
+        .max = 1.f,
+        .format = "%.3f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
 
     // Display Output
@@ -636,14 +660,22 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismShoulder", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismContrastMode", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismCompression", 5.f);
+  renodx::utils::settings::UpdateSetting("PrismWhiteClip", 100.f);
+  renodx::utils::settings::UpdateSetting("PrismExposure", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismSaturation", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismHighlightSaturation", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismBlowout", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismHighlightIntensity", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismHighlightDefinition", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismContrast", 1.075f);
+  renodx::utils::settings::UpdateSetting("PrismShadowSoftness", 0.56f);
+  renodx::utils::settings::UpdateSetting("PrismShadowBrightness", 0.72f);
+  renodx::utils::settings::UpdateSetting("PrismDeepShadow", 0.f);
+  renodx::utils::settings::UpdateSetting("PrismAnchorIn", 0.18f);
+  renodx::utils::settings::UpdateSetting("PrismAnchorOut", 0.175f);
   renodx::utils::settings::UpdateSetting("GammaMode", 0.f);
   renodx::utils::settings::UpdateSetting("SwapChainCustomColorSpace", 0.f);
   renodx::utils::settings::UpdateSetting("ForceAnisotropy", 0.f);

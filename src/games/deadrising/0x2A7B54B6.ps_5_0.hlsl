@@ -1,5 +1,7 @@
 // XfFilter levels (XfFilter.fx:1808): in/out black-white remap + per-channel gamma.
 #include "./shared.h"
+#include "./prism/prism.hlsl"
+#include "./prism_primaries.hlsli"
 
 static const float LEVELS_DECODE_GAMMA = 2.2f;
 
@@ -35,11 +37,6 @@ float3 LevelsDecode(float3 gamma_rgb) {
   return renodx::color::gamma::DecodeSafe(gamma_rgb, LEVELS_DECODE_GAMMA);
 }
 
-static const float TONE_MAP_TYPE_C_INFINITY = 4.f;
-static const float CINF_SCALING_MAX_CHANNEL = 0.f;
-static const float CINF_SCALING_LUMINANCE = 1.f;
-static const float CINF_SCALING_PER_CHANNEL = 2.f;
-
 SamplerState PointSampler0_s : register(s0);
 Texture2D<float4> XfPointTex0 : register(t0);
 
@@ -53,32 +50,31 @@ void main(
   o0.rgb = LevelsGamma(color.rgb);
   if (RENODX_TONE_MAP_TYPE != 0) {
     // RenoDX: unclipped gamma 2.2 scene -> linear -> HDR tone map -> output encoding
-    if (RENODX_TONE_MAP_TYPE == TONE_MAP_TYPE_C_INFINITY) {
-      float3 decoded = LevelsDecode(o0.rgb);
-      float3 graded = renodx::color::grade::UserColorGrading(
-          decoded,
-          RENODX_TONE_MAP_EXPOSURE,
-          RENODX_TONE_MAP_HIGHLIGHTS,
-          RENODX_TONE_MAP_SHADOWS,
-          RENODX_TONE_MAP_CONTRAST,
-          RENODX_TONE_MAP_SATURATION);
-      float peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
-      float anchor = min(CUSTOM_CINF_ANCHOR, CUSTOM_CINF_ANCHOR * peak);
-      if (CUSTOM_CINF_SCALING == CINF_SCALING_MAX_CHANNEL) {
-        graded = renodx::tonemap::c_infinity_rolloff::MaxChannel(graded, peak, anchor, CUSTOM_CINF_STRENGTH);
-      } else if (CUSTOM_CINF_SCALING == CINF_SCALING_LUMINANCE) {
-        float y = renodx::color::y::from::BT709(graded);
-        float y_rolled = renodx::tonemap::CInfinityRollOff(y, peak, anchor, CUSTOM_CINF_STRENGTH);
-        graded *= y > 0.f ? y_rolled / y : 1.f;
-      } else {
-        graded = renodx::tonemap::CInfinityRollOff(graded, (float3)peak, (float3)anchor, CUSTOM_CINF_STRENGTH);
-      }
-      renodx::draw::Config config = renodx::draw::BuildConfig();
-      config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
-      o0.rgb = renodx::draw::RenderIntermediatePass(graded, config);
-    } else {
-      o0.rgb = renodx::draw::RenderIntermediatePass(renodx::draw::ToneMapPass(renodx::color::srgb::DecodeSafe(o0.rgb)));
-    }
+    const renodx::tonemap::prism::Config config = renodx::tonemap::prism::config::CreateResolved(
+        RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS,
+        shader_injection.prism_anchor_in,
+        shader_injection.prism_anchor_out,
+        DEADRISING_PRISM_INSET,
+        DEADRISING_PRISM_OUTSET,
+        DEADRISING_PRISM_INSET_TO_XYZ,
+        shader_injection.prism_compression,
+        shader_injection.prism_contrast_mode == 0.f ? renodx::tonemap::prism::CONTRAST_FUNCTION_POW : renodx::tonemap::prism::CONTRAST_FUNCTION_ANCHORED,
+        shader_injection.prism_highlight_intensity,
+        shader_injection.prism_shadow_brightness,
+        shader_injection.prism_contrast,
+        shader_injection.prism_saturation,
+        shader_injection.prism_highlight_saturation,
+        shader_injection.prism_blowout,
+        shader_injection.prism_deep_shadow,
+        shader_injection.prism_highlight_definition,
+        shader_injection.prism_shadow_softness,
+        shader_injection.prism_white_clip,
+        shader_injection.prism_shoulder == 0.f ? renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD : renodx::tonemap::prism::SHOUDER_CINFINITY_ROLLOFF,
+        renodx::tonemap::prism::GAMUT_CLIP_BT2020);
+    float3 graded = renodx::tonemap::prism::BT709(LevelsDecode(o0.rgb) * exp2(shader_injection.prism_exposure), config);
+    renodx::draw::Config draw_config = renodx::draw::BuildConfig();
+    draw_config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
+    o0.rgb = renodx::draw::RenderIntermediatePass(graded, draw_config);
   }
   o0.a = color.a;
 }
