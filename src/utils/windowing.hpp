@@ -257,11 +257,12 @@ static bool ApplyFakeFullscreen(HWND hwnd, uint32_t width, uint32_t height) {
   }
 
   if (IsIconic(hwnd) == TRUE) {
-    ShowWindow(hwnd, was_foreground ? SW_RESTORE : SW_SHOWNOACTIVATE);
+    ShowWindowAsync(hwnd, was_foreground ? SW_RESTORE : SW_SHOWNOACTIVATE);
   }
 
-  UpdateWindow(hwnd);
-  SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+  // Runs inside Present: never dispatch to the game's window procedure synchronously (it may wait on its render thread,
+  // which needs the device lock Present holds).
+  PostMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
 
   return true;
 }
