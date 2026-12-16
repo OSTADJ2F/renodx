@@ -404,7 +404,7 @@ settings_ui::Settings settings = {
     new settings_ui::Setting{
         .key = "PrismShadowSoftness",
         .binding = &shader_injection.prism_shadow_softness,
-        .default_value = 0.56f,
+        .default_value = 1.f,
         .label = "Shadow softness",
         .section = COLOR_GRADING_SECTION,
         .tooltip = "Softness of the shadow roll-off.",
@@ -416,7 +416,7 @@ settings_ui::Settings settings = {
     new settings_ui::Setting{
         .key = "PrismShadowBrightness",
         .binding = &shader_injection.prism_shadow_brightness,
-        .default_value = 0.72f,
+        .default_value = 1.f,
         .label = "Shadow brightness",
         .section = COLOR_GRADING_SECTION,
         .tooltip = "Brightness of shadows.",
@@ -452,7 +452,7 @@ settings_ui::Settings settings = {
     new settings_ui::Setting{
         .key = "PrismAnchorOut",
         .binding = &shader_injection.prism_anchor_out,
-        .default_value = 0.175f,
+        .default_value = 0.18f,
         .label = "Anchor out",
         .section = COLOR_GRADING_SECTION,
         .tooltip = "Output mid-gray anchor.",
@@ -671,11 +671,11 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("PrismHighlightIntensity", 1.f);
   renodx::utils::settings::UpdateSetting("PrismHighlightDefinition", 1.f);
   renodx::utils::settings::UpdateSetting("PrismContrast", 1.075f);
-  renodx::utils::settings::UpdateSetting("PrismShadowSoftness", 0.56f);
-  renodx::utils::settings::UpdateSetting("PrismShadowBrightness", 0.72f);
+  renodx::utils::settings::UpdateSetting("PrismShadowSoftness", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismShadowBrightness", 1.f);
   renodx::utils::settings::UpdateSetting("PrismDeepShadow", 0.f);
   renodx::utils::settings::UpdateSetting("PrismAnchorIn", 0.18f);
-  renodx::utils::settings::UpdateSetting("PrismAnchorOut", 0.175f);
+  renodx::utils::settings::UpdateSetting("PrismAnchorOut", 0.18f);
   renodx::utils::settings::UpdateSetting("GammaMode", 0.f);
   renodx::utils::settings::UpdateSetting("SwapChainCustomColorSpace", 0.f);
   renodx::utils::settings::UpdateSetting("ForceAnisotropy", 0.f);
