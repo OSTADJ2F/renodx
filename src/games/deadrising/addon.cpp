@@ -33,6 +33,7 @@
 #include "./exe_patches.hpp"
 #include "./mv_capture.hpp"
 #include "./mv_fill.hpp"
+#include "./mv_pairs.hpp"
 #include "./mv_targets.hpp"
 #include "./shared.h"
 #include "./ui.hpp"
@@ -69,6 +70,7 @@ bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
 // Post chain draws that carry the motion vector work (it must not depend on the bloom path, which differs indoors and outdoors).
 void OnDepthResolveDrawn(reshade::api::command_list* cmd_list) {
   deadrising_mv::RunFill(cmd_list);
+  deadrising_mv::OnPairFillPoint(cmd_list);
 }
 
 void OnFinalCopyDrawn(reshade::api::command_list* cmd_list) {
@@ -682,6 +684,13 @@ settings_ui::Settings settings = {
         .on_change = []() { deadrising_mv::Arm(); },
     },
     new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Capture MV pairs",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Needs Motion Vectors On. Starts 1.5 s after the click (close the overlay and act): captures 4 frame pairs 0.75 s apart to re\\velocity\\runtime\\pair<k>_*.bin and pair<k>.json for validate_mv.py.",
+        .on_change = []() { deadrising_mv::RequestPairCapture(); },
+    },
+    new settings_ui::Setting{
         .key = "MotionVectors",
         .binding = &motion_vectors,
         .value_type = settings_ui::SettingValueType::INTEGER,
@@ -997,6 +1006,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
   deadrising_mv::OnFillDestroyDevice(device);
+  deadrising_mv::OnPairsDestroyDevice(device);
   deadrising_mv::OnDestroyDevice(device);
 }
 

@@ -61,6 +61,10 @@ constexpr uint32_t ABLATION_MODES = 6;
 constexpr uint32_t CAMERA_LEADER_MIN_VOTES = 64;
 constexpr uint32_t AB_DISCARD_FRAMES = 2;
 constexpr uint32_t MAX_CAMERA_CANDIDATES = 4;
+constexpr uint32_t MAX_DIAG_CANDIDATES = 32;  // candidate table size while candidate_diag is set (nothing is evicted)
+constexpr uint32_t MAX_CANDIDATE_TARGETS = 3;
+constexpr uint32_t MAX_CANDIDATE_LOG_CANDIDATES = 6;
+constexpr uint32_t MAX_CANDIDATE_LOG_LINES = 400;
 
 struct PipelineMaterial {
   bool view_proj_used;
@@ -181,7 +185,21 @@ struct FrameTiming {
 
 struct CameraCandidate {
   std::array<float, 16> matrix;
-  uint32_t votes;
+  uint32_t votes;  // draws that carried this matrix (every draw votes while candidate_diag is set)
+  // Distinct (RTV0, viewport) pairs of the voting draws, recorded only while candidate_diag is set.
+  uint32_t target_count;
+  std::array<uint64_t, MAX_CANDIDATE_TARGETS> rtv0;
+  std::array<std::array<float, 2>, MAX_CANDIDATE_TARGETS> viewport;
+};
+
+// Set while a pair capture is armed: every material draw votes and is attributed, the candidate table has MAX_DIAG_CANDIDATES slots and the
+// frame's candidates are logged to mvcap.
+inline std::atomic<bool> candidate_diag = false;
+
+struct CandidateSnapshot {
+  uint32_t count;
+  int32_t leader;
+  std::array<CameraCandidate, MAX_DIAG_CANDIDATES> items;
 };
 
 // Everything below is touched only on the render thread (except where an atomic is used).
@@ -189,7 +207,7 @@ struct RenderState {
   uint64_t frame;
   uint64_t seen_signal;
   uint64_t seen_activation;
-  std::array<CameraCandidate, MAX_CAMERA_CANDIDATES> candidates;
+  std::array<CameraCandidate, MAX_DIAG_CANDIDATES> candidates;
   uint32_t candidate_count;
   int32_t leader;  // candidate with the most votes so far this frame, -1 if none
   uint64_t frame_vs_mask;  // bit per vs_records index that drew this frame
@@ -310,33 +328,45 @@ inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
   return cached;
 }
 
+// The camera position solves the clip x, y and w rows = 0 (c0, c1, c3); row 3's xyz is the forward direction.
+inline bool CameraPose(const std::array<float, 16>& matrix, std::array<float, 3>* position, std::array<float, 3>* forward) {
+  const auto cross = [](const float* a, const float* b) { return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
+  const float* row_x = &matrix[0];
+  const float* row_y = &matrix[4];
+  const float* row_w = &matrix[12];
+  const auto yw = cross(row_y, row_w);
+  const auto wx = cross(row_w, row_x);
+  const auto xy = cross(row_x, row_y);
+  const float determinant = row_x[0] * yw[0] + row_x[1] * yw[1] + row_x[2] * yw[2];
+  const float length = std::hypot(row_w[0], row_w[1], row_w[2]);
+  if (!(std::fabs(determinant) > 1e-12f) || !(length > 0.f)) return false;
+  for (uint32_t axis = 0; axis < 3; axis++) {
+    (*position)[axis] = -(row_x[3] * yw[axis] + row_y[3] * wx[axis] + row_w[3] * xy[axis]) / determinant;
+    (*forward)[axis] = row_w[axis] / length;
+  }
+  return true;
+}
+
+// Depth is z/w = A + B / d for a point at view distance d (w): rows 2 and 3 give A and B, and D3D depth 0..1 maps d = near..far.
+inline void CameraDepthRange(const std::array<float, 16>& matrix, float* near_plane, float* far_plane) {
+  const float* row_z = &matrix[8];
+  const float* row_w = &matrix[12];
+  const float length_squared = row_w[0] * row_w[0] + row_w[1] * row_w[1] + row_w[2] * row_w[2];
+  const float a = (row_z[0] * row_w[0] + row_z[1] * row_w[1] + row_z[2] * row_w[2]) / length_squared;
+  const float b = row_z[3] - a * row_w[3];
+  *near_plane = -b / a;
+  *far_plane = b / (1.f - a);
+}
+
 // Measures the current leader against the previous frame's camera and sets camera_reset, camera_delta and camera_angle. The settle
 // cutoff only limits camera votes; this runs at frame swap and on demand (CameraReset()).
 inline void UpdateCameraReset() {
   if (!render.has_current_camera || !render.has_previous_camera) return;
-    // The camera position solves the clip x, y and w rows = 0 (c0, c1, c3); row 3's xyz is the forward direction.
-    const auto pose = [](const std::array<float, 16>& matrix, std::array<float, 3>* position, std::array<float, 3>* forward) {
-      const auto cross = [](const float* a, const float* b) { return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
-      const float* row_x = &matrix[0];
-      const float* row_y = &matrix[4];
-      const float* row_w = &matrix[12];
-      const auto yw = cross(row_y, row_w);
-      const auto wx = cross(row_w, row_x);
-      const auto xy = cross(row_x, row_y);
-      const float determinant = row_x[0] * yw[0] + row_x[1] * yw[1] + row_x[2] * yw[2];
-      const float length = std::hypot(row_w[0], row_w[1], row_w[2]);
-      if (!(std::fabs(determinant) > 1e-12f) || !(length > 0.f)) return false;
-      for (uint32_t axis = 0; axis < 3; axis++) {
-        (*position)[axis] = -(row_x[3] * yw[axis] + row_y[3] * wx[axis] + row_w[3] * xy[axis]) / determinant;
-        (*forward)[axis] = row_w[axis] / length;
-      }
-      return true;
-    };
   std::array<float, 3> current_position;
   std::array<float, 3> current_forward;
   std::array<float, 3> previous_position;
   std::array<float, 3> previous_forward;
-  if (!pose(render.current_camera, &current_position, &current_forward) || !pose(render.previous_camera, &previous_position, &previous_forward)) return;
+  if (!CameraPose(render.current_camera, &current_position, &current_forward) || !CameraPose(render.previous_camera, &previous_position, &previous_forward)) return;
   render.camera_delta = std::hypot(current_position[0] - previous_position[0], current_position[1] - previous_position[1], current_position[2] - previous_position[2]);
   const float cosine = current_forward[0] * previous_forward[0] + current_forward[1] * previous_forward[1] + current_forward[2] * previous_forward[2];
   render.camera_angle = std::acos(std::clamp(cosine, -1.f, 1.f)) * (180.f / 3.14159265f);
@@ -344,6 +374,61 @@ inline void UpdateCameraReset() {
   if (render.camera_reset) {
     LogOnce(OneShot::kCameraReset, "camera reset: moved {:.5g} units, turned {:.4g} degrees", render.camera_delta, render.camera_angle);
   }
+}
+
+// Copies this frame's candidate table (votes so far). Render thread only.
+inline CandidateSnapshot SnapshotCandidates() {
+  CandidateSnapshot snapshot = {};
+  snapshot.count = render.candidate_count;
+  snapshot.leader = render.leader;
+  std::copy_n(render.candidates.begin(), render.candidate_count, snapshot.items.begin());
+  return snapshot;
+}
+
+// One mvcap line per candidate (up to MAX_CANDIDATE_LOG_CANDIDATES by votes) for the frame that just ended; armed pair captures only.
+inline void LogCandidates() {
+  static uint32_t lines = 0;
+  std::array<uint32_t, MAX_DIAG_CANDIDATES> order = {};
+  for (uint32_t i = 0; i < render.candidate_count; i++) order[i] = i;
+  std::sort(order.begin(), order.begin() + render.candidate_count, [](uint32_t a, uint32_t b) { return render.candidates[a].votes > render.candidates[b].votes; });
+  for (uint32_t rank = 0; rank < std::min(render.candidate_count, MAX_CANDIDATE_LOG_CANDIDATES) && lines < MAX_CANDIDATE_LOG_LINES; rank++, lines++) {
+    const CameraCandidate& candidate = render.candidates[order[rank]];
+    std::array<float, 3> position = {};
+    std::array<float, 3> forward = {};
+    float near_plane = 0.f;
+    float far_plane = 0.f;
+    const bool posed = CameraPose(candidate.matrix, &position, &forward);
+    CameraDepthRange(candidate.matrix, &near_plane, &far_plane);
+    std::string matrix;
+    for (const float value : candidate.matrix) matrix += std::format("{:.9g} ", value + 0.f);
+    std::string targets;
+    for (uint32_t i = 0; i < candidate.target_count; i++) targets += std::format(" rtv0={:#x} vp={}x{}", candidate.rtv0[i], candidate.viewport[i][0], candidate.viewport[i][1]);
+    const std::string line = std::format("candidate frame={} {}/{} leader={} votes={} posed={} pos=[{:.5g} {:.5g} {:.5g}] fwd=[{:.5g} {:.5g} {:.5g}] near={:.5g} far={:.5g} matrix=[{}]{}",
+                                         render.frame, rank + 1, render.candidate_count, order[rank] == static_cast<uint32_t>(render.leader), candidate.votes, posed, position[0], position[1],
+                                         position[2], forward[0], forward[1], forward[2], near_plane, far_plane, matrix, targets);
+    if (capture_file != nullptr) {
+      std::fprintf(capture_file, "%s\n", line.c_str());
+    } else {
+      reshade::log::message(reshade::log::level::info, line.c_str());
+    }
+  }
+}
+
+// Records the draw's (RTV0, viewport) on its candidate the first time that pair is seen.
+inline void NoteCandidateTarget(reshade::api::command_list* cmd_list, CameraCandidate* candidate) {
+  if (candidate->target_count >= MAX_CANDIDATE_TARGETS) return;
+  std::array<float, 2> viewport = {};
+  if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d11) {
+    UINT count = 1;
+    D3D11_VIEWPORT native = {};
+    reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native())->RSGetViewports(&count, &native);
+    viewport = {native.Width, native.Height};
+  }
+  for (uint32_t i = 0; i < candidate->target_count; i++) {
+    if (candidate->rtv0[i] == render.bound_rtv0 && candidate->viewport[i] == viewport) return;
+  }
+  candidate->rtv0[candidate->target_count] = render.bound_rtv0;
+  candidate->viewport[candidate->target_count++] = viewport;
 }
 
 // Runs on the render thread at its first event after a present (or after capture switched on). Swaps previous/current frame
@@ -442,6 +527,7 @@ inline void SyncFrame() {
   render.camera_reset = false;
   render.camera_delta = -1.f;
   render.camera_angle = -1.f;
+  if (candidate_diag.load(std::memory_order_relaxed)) LogCandidates();
   render.candidate_count = 0;
   render.leader = -1;
   render.frame_vs_mask = 0;
@@ -515,7 +601,8 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
 
   // Depth-only draws (no PS) and VS that never read gXfViewProj must not vote for the camera or supply the matrix map.
   if (has_ps) {
-    if (vs.view_proj_used && entry->has_camera && !render.camera_settled && mode != CaptureMode::kNoCameraVote) {
+    const bool diag_candidates = candidate_diag.load(std::memory_order_relaxed);
+    if (vs.view_proj_used && entry->has_camera && (diag_candidates || !render.camera_settled) && mode != CaptureMode::kNoCameraVote) {
       // Vote: the camera is the matrix most material draws with a PS carry in c0..c3 (the first draws can be fixed-camera overlays).
       CameraCandidate* match = nullptr;
       for (uint32_t i = 0; i < render.candidate_count; i++) {
@@ -524,9 +611,10 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
       if (match == nullptr) {
         // When full, evict the weakest non-leader: cube-map probe faces (once per second) would otherwise lock out the scene camera.
         uint32_t slot = render.candidate_count;
-        if (slot == MAX_CAMERA_CANDIDATES) {
+        const uint32_t capacity = (diag_candidates ? MAX_DIAG_CANDIDATES : MAX_CAMERA_CANDIDATES);
+        if (slot == capacity) {
           slot = (render.leader == 0 ? 1 : 0);
-          for (uint32_t i = 0; i < MAX_CAMERA_CANDIDATES; i++) {
+          for (uint32_t i = 0; i < capacity; i++) {
             if (static_cast<int32_t>(i) != render.leader && render.candidates[i].votes < render.candidates[slot].votes) slot = i;
           }
         } else {
@@ -535,9 +623,11 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
         match = &render.candidates[slot];
         std::memcpy(match->matrix.data(), entry->camera, sizeof(entry->camera));
         match->votes = 0;
+        match->target_count = 0;
       }
       if (match != nullptr) {
         match->votes++;
+        if (diag_candidates) NoteCandidateTarget(cmd_list, match);
         const auto index = static_cast<int32_t>(match - render.candidates.data());
         if (render.leader < 0 || (index != render.leader && match->votes > render.candidates[render.leader].votes)) {
           render.leader = index;
@@ -555,7 +645,7 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
       }
       const uint32_t leader_votes = (render.leader >= 0 ? render.candidates[render.leader].votes : 0);
       // No total-vote cap: cube-map probe faces come first and a cap ended the vote with a probe face leading (83/45 on probe frames).
-      render.camera_settled = leader_votes >= CAMERA_LEADER_MIN_VOTES && leader_votes >= 4 * runner_up_votes;
+      render.camera_settled = !diag_candidates && leader_votes >= CAMERA_LEADER_MIN_VOTES && leader_votes >= 4 * runner_up_votes;
     }
     // c271 set means the draw samples the matrix map; static draws can leave a stale t0 bound.
     if (entry->map_factor_set && render.bound_t0 != 0) {
@@ -704,7 +794,8 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   const internal::VsRecord& vs = internal::vs_records[internal::render.bound_vs_record];
   // Every 8th buffer whose VS reads gXfViewProj is sampled for the camera vote.
   entry.has_camera = false;
-  if (!internal::render.camera_settled && mode != internal::CaptureMode::kNoCameraVote && vs.view_proj_used && (internal::render.camera_unmaps++ & 7) == 0) {
+  const bool diag_candidates = internal::candidate_diag.load(std::memory_order_relaxed);
+  if ((diag_candidates || !internal::render.camera_settled) && mode != internal::CaptureMode::kNoCameraVote && vs.view_proj_used && ((internal::render.camera_unmaps++ & 7) == 0 || diag_candidates)) {
     std::memcpy(entry.camera, bytes + internal::CAMERA_OFFSET, sizeof(entry.camera));
     entry.has_camera = true;
   }
