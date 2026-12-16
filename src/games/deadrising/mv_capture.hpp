@@ -1,0 +1,949 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <include/reshade.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <bit>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#include "../../utils/data.hpp"
+#include "../../utils/pipeline.hpp"
+#include "../../utils/state.hpp"
+#include "./mv_hooks.hpp"
+
+// Render-thread half of the motion vector capture. All D3D11 draws come from one thread on the immediate context, and each
+// draw's VS b0 is its own 6144-byte dynamic buffer: Map(WRITE_DISCARD), Unmap, bind at VS b0, draw. The few constants needed are
+// read at unmap (the mapped memory is write-combined, so reads are kept to c51..c53, c271 and, until a frame has its camera,
+// c0..c3). The draw event then classifies the draw, looks constant-palette objects up in the node table (mv_hooks.hpp) and
+// publishes the result through MotionForDraw. Handlers early-out on one relaxed atomic load while capture is inactive.
+namespace deadrising_mv {
+
+namespace internal {
+
+// A material VS is found at runtime: its b0 cbuffer has gXfViewProj at byte 0, gXfJointWorld at 816 (c51) and gXfMatrixMapFactor at
+// 4336 (c271) in the DXBC reflection (RDEF). Whether gXfViewProj is actually read (D3D_SVF_USED) decides if the VS may vote for the
+// frame camera. See mv/VS_SET.md.
+constexpr uint32_t VIEW_PROJ_BYTE_OFFSET = 0;
+constexpr uint32_t JOINT_WORLD_BYTE_OFFSET = 51 * 16;
+constexpr uint32_t MAP_FACTOR_BYTE_OFFSET = 271 * 16;
+constexpr uint32_t SVF_USED = 2;
+constexpr uint32_t MAX_VS_RECORDS = 64;
+constexpr uint32_t AB_BLOCK_PRESENTS = 30;
+constexpr uint32_t ABLATION_MODES = 6;
+constexpr uint32_t CAMERA_LEADER_MIN_VOTES = 64;
+constexpr uint32_t AB_DISCARD_FRAMES = 2;
+constexpr uint32_t MAX_CAMERA_CANDIDATES = 4;
+
+struct PipelineMaterial {
+  bool view_proj_used;
+};
+
+constexpr uint64_t DRAW_BUFFER_SIZE = 6144;
+constexpr uint32_t CAMERA_OFFSET = 0;
+constexpr uint32_t JOINT0_OFFSET = 51 * 16;
+constexpr uint32_t MAP_FACTOR_OFFSET = 271 * 16;
+constexpr uint32_t PENDING_MAPS = 4;
+constexpr uint32_t CONSTANT_RING_SIZE = 16;
+constexpr uint32_t VS_CACHE_SIZE = 64;
+constexpr uint32_t MAX_PALETTE_LINES_PER_FRAME = 8;
+constexpr float PALETTE_LINE_MIN_DELTA = 1.f;
+
+// A draw buffer mapped while a material VS is bound, waiting for its unmap.
+struct PendingMap {
+  uint64_t handle;
+  const void* mapped;
+};
+
+// Constants read at unmap, kept in a small ring: a buffer is bound and drawn right after its unmap.
+struct BufferEntry {
+  uint64_t handle;
+  uint64_t unmap_vs_pipeline;  // VS pipeline bound when the buffer was unmapped (diagnostics)
+  float joint0[12];
+  float map_factor[4];
+  float camera[16];
+  bool has_camera;  // camera was read at unmap (only every 8th eligible buffer is)
+};
+
+struct VsCacheEntry {
+  uint64_t pipeline;
+  uint32_t epoch;
+  int32_t record;  // index into vs_records, -1 for a non-material VS
+};
+
+struct FrameStats {
+  uint32_t material_draws;
+  uint32_t no_ps_draws;
+  uint32_t static_draws;
+  uint32_t skinned_draws;
+  uint32_t palette_hits;
+  uint32_t palette_misses;
+  uint32_t spawn_invalid;
+  uint32_t unassociated_draws;
+  uint32_t palette_lines;
+  float max_palette_delta;
+};
+
+// One per distinct material VS seen. The hash is atomic so IsMaterialVs can scan it from any thread; counters are render-thread only.
+struct VsRecord {
+  std::atomic<uint32_t> hash;
+  bool view_proj_used;
+  uint32_t draws;
+  uint32_t draws_with_ps;
+  uint32_t palette_hits;
+  uint32_t palette_misses;
+  uint32_t spawn_invalid;
+};
+
+// Per-frame event counters, filled only while diagnosing.
+struct FrameTiming {
+  uint32_t unmaps;
+  uint32_t unmaps_vs_material;  // VS bound at unmap time is a material VS
+  uint32_t consumed_draws;
+  uint32_t consumed_same_vs;  // draw's VS equals the VS bound when its buffer was unmapped
+  uint32_t maps_material_vs;  // maps with a material VS bound
+  uint32_t pending_miss_at_unmap;  // unmaps with a material VS bound whose map was not recorded
+  uint32_t node_lookups;
+  uint32_t node_probes;
+  uint32_t node_multi_cell;  // lookups that probed more than one cell
+  uint32_t palette_vs_c271x;  // draws of the known constant-palette VS with c271.x != 0
+  uint32_t node_fallbacks;  // index missed, the generation being filled was scanned
+  uint32_t fallback_hits;
+  uint32_t index_records;  // records in the node index built at this frame's swap
+  uint32_t late_index_builds;
+  uint64_t index_build;  // ticks the build took
+};
+
+struct CameraCandidate {
+  std::array<float, 16> matrix;
+  uint32_t votes;
+};
+
+// Everything below is touched only on the render thread (except where an atomic is used).
+struct RenderState {
+  uint64_t frame;
+  uint64_t seen_signal;
+  uint64_t seen_activation;
+  std::array<CameraCandidate, MAX_CAMERA_CANDIDATES> candidates;
+  uint32_t candidate_count;
+  int32_t leader;  // candidate with the most votes so far this frame, -1 if none
+  uint64_t frame_vs_mask;  // bit per vs_records index that drew this frame
+  uint32_t eligible_votes;
+  uint32_t camera_unmaps;
+  bool frame_diag;  // this frame is logged (FULL block, past warm-up)
+  bool camera_settled;  // enough votes: c0..c3 are no longer read or compared this frame
+  bool has_current_camera;
+  bool has_previous_camera;
+  std::array<float, 16> current_camera;
+  std::array<float, 16> previous_camera;
+  uint64_t bound_t0;  // SRV last bound at VS t0
+  uint64_t frame_t0;  // t0 of this frame's first skinned material draw
+  uint64_t previous_t0;
+  uint32_t frame_t0_variants;
+  BufferEntry* bound_b0;
+  DrawMotion motion;
+  bool motion_valid;
+  FrameStats stats;
+  FrameTiming timing;
+  uint64_t bound_vs_pipeline;
+  int32_t bound_vs_record;  // vs_records index of the bound VS, -1 if not material
+  std::string lines;
+};
+
+inline std::array<PendingMap, PENDING_MAPS> pending_maps;
+inline uint32_t pending_next = 0;
+inline std::array<BufferEntry, CONSTANT_RING_SIZE> constant_ring;
+inline uint32_t constant_ring_next = 0;
+inline std::array<VsCacheEntry, VS_CACHE_SIZE> vs_cache;
+inline std::array<VsRecord, MAX_VS_RECORDS> vs_records;
+inline uint32_t vs_record_count = 0;
+inline renodx::utils::data::ParallelFlatHashMap<uint64_t, PipelineMaterial, std::shared_mutex> material_pipelines;
+inline std::atomic<uint32_t> pipeline_epoch = 1;
+inline std::atomic<uint32_t> render_thread_id = 0;
+inline uint32_t node_setups_seen = 0;
+inline std::atomic<uint32_t> material_draws_last_frame = 0;
+inline RenderState render;
+inline FrameTiming timing_sum;
+inline uint32_t timing_frames = 0;
+inline uint64_t tsc_start = 0;
+inline int64_t qpc_start = 0;
+inline double ticks_per_us = 0.0;
+inline double qpc_ticks_per_us = 1.0;
+inline std::FILE* capture_file = nullptr;
+
+inline bool OnRenderThread() {
+  return GetCurrentThreadId() == render_thread_id.load(std::memory_order_relaxed);
+}
+
+// Draw-time events run on a different thread than present, so the render thread is the first one to deliver a draw or bind event.
+inline bool LatchRenderThread() {
+  const uint32_t thread = GetCurrentThreadId();
+  uint32_t expected = 0;
+  if (render_thread_id.compare_exchange_strong(expected, thread)) {
+    LogOnce(OneShot::kRenderThread, "render thread id {} (first draw/bind event)", thread);
+    return true;
+  }
+  return expected == thread;
+}
+
+inline uint64_t sum_frame_material_draws = 0;
+inline uint32_t total_material_draws = 0;
+
+// Frame lines and the counters behind them are only produced in FULL blocks of the ablation run.
+inline bool Diagnosing() {
+  return capture_file != nullptr && capture_mode.load(std::memory_order_relaxed) == CaptureMode::kFull && !ab_warmup.load(std::memory_order_relaxed);
+}
+
+// Resolves a pipeline to its vs_records slot through the render-thread cache (no lock on a hit). -1 for a non-material VS.
+inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
+  VsCacheEntry& cached = vs_cache[(pipeline_handle >> 4) % VS_CACHE_SIZE];
+  const uint32_t epoch = pipeline_epoch.load(std::memory_order_relaxed);
+  if (cached.pipeline == pipeline_handle && cached.epoch == epoch) return cached;
+
+  cached = {.pipeline = pipeline_handle, .epoch = epoch, .record = -1};
+  bool view_proj_used = false;
+  const bool is_material = material_pipelines.if_contains(pipeline_handle, [&view_proj_used](const auto& pair) { view_proj_used = pair.second.view_proj_used; });
+  if (!is_material) return cached;
+
+  const uint32_t vs_hash = renodx::utils::pipeline::GetPipelineShaderHash(reshade::api::pipeline{pipeline_handle}, reshade::api::pipeline_stage::vertex_shader);
+  for (uint32_t i = 0; i < vs_record_count; i++) {
+    if (vs_records[i].hash.load(std::memory_order_relaxed) == vs_hash) cached.record = static_cast<int32_t>(i);
+  }
+  if (cached.record < 0 && vs_record_count < MAX_VS_RECORDS) {
+    VsRecord& added = vs_records[vs_record_count];
+    added.view_proj_used = view_proj_used;
+    added.hash.store(vs_hash, std::memory_order_relaxed);
+    cached.record = static_cast<int32_t>(vs_record_count++);
+    LogOnce(OneShot::kMaterialDraw, "first material VS resolved: vs={:#010x} uses_viewproj={}", vs_hash, view_proj_used);
+  } else if (cached.record < 0) {
+    LogOnce(OneShot::kVsRecordsFull, "material VS record table full ({} entries)", MAX_VS_RECORDS);
+  }
+  return cached;
+}
+
+// Runs on the render thread at its first event after a present (or after capture switched on). Swaps previous/current frame
+// state (camera, matrix map, node table generation) and writes the diagnostic frame line for the frame that just ended.
+inline void SyncFrame() {
+  const uint64_t signal = frame_signal.load(std::memory_order_relaxed);
+  if (signal == render.seen_signal) return;
+  const uint64_t activation = activation_count.load(std::memory_order_relaxed);
+
+  if (activation != render.seen_activation) {
+    const uint64_t frame = render.frame;
+    render = {};
+    render.frame = frame + 1;
+    render.seen_activation = activation;
+    render.seen_signal = signal;
+    render.leader = -1;
+    render.bound_vs_record = -1;
+    render.frame_diag = Diagnosing();
+    late_index_valid = false;
+    late_index_builds = 0;
+    late_indexed_total = 0;
+    return;
+  }
+  render.seen_signal = signal;
+
+  const bool ring_advanced = render.frame_t0 != 0 && render.previous_t0 != 0 && render.frame_t0 != render.previous_t0;
+  if (ring_advanced) {
+    LogOnce(OneShot::kRingAdvance, "matrix map ring advanced: SRV {:#x} -> {:#x}", render.previous_t0, render.frame_t0);
+  }
+  uint32_t setups_total = 0;
+  for (uint32_t worker = 0; worker < std::min(worker_count.load(std::memory_order_relaxed), MAX_WORKER_THREADS); worker++) {
+    setups_total += worker_nodes[worker].setups.load(std::memory_order_relaxed);
+  }
+  const uint32_t node_setups = setups_total - node_setups_seen;
+  node_setups_seen = setups_total;
+  node_setups_last_frame.store(node_setups, std::memory_order_relaxed);
+  material_draws_last_frame.store(render.stats.material_draws, std::memory_order_relaxed);
+
+  if (render.frame_diag) {
+    const FrameStats& stats = render.stats;
+    uint32_t runner_up_votes = 0;
+    for (uint32_t i = 0; i < render.candidate_count; i++) {
+      if (static_cast<int32_t>(i) != render.leader) runner_up_votes = std::max(runner_up_votes, render.candidates[i].votes);
+    }
+    const uint32_t winner_votes = (render.leader >= 0 ? render.candidates[render.leader].votes : 0);
+    sum_frame_material_draws += stats.material_draws;
+    std::string camera = "none";
+    if (render.has_current_camera) {
+      camera = "[";
+      for (const float value : render.current_camera) camera += std::format("{:.5g} ", value + 0.f);
+      camera += "]";
+    }
+    const FrameTiming& timing = render.timing;
+    timing_frames++;
+    timing_sum.unmaps += timing.unmaps;
+    timing_sum.unmaps_vs_material += timing.unmaps_vs_material;
+    timing_sum.consumed_draws += timing.consumed_draws;
+    timing_sum.consumed_same_vs += timing.consumed_same_vs;
+    timing_sum.maps_material_vs += timing.maps_material_vs;
+    timing_sum.pending_miss_at_unmap += timing.pending_miss_at_unmap;
+    timing_sum.node_lookups += timing.node_lookups;
+    timing_sum.node_probes += timing.node_probes;
+    timing_sum.node_multi_cell += timing.node_multi_cell;
+    timing_sum.palette_vs_c271x += timing.palette_vs_c271x;
+    timing_sum.node_fallbacks += timing.node_fallbacks;
+    timing_sum.fallback_hits += timing.fallback_hits;
+    timing_sum.late_index_builds += timing.late_index_builds;
+    timing_sum.index_records += timing.index_records;
+    timing_sum.index_build += timing.index_build;
+    std::fprintf(capture_file,
+                 "frame %llu: unmaps=%u "
+                 "unmaps_vs_material=%u consumed=%u consumed_same_vs=%u maps_material_vs=%u pending_miss_at_unmap=%u node_probe_avg=%.2f node_multi_cell=%u palette_vs_c271x=%u node_fallbacks=%u fallback_hits=%u late_index_builds=%u index_records=%u node_index_build_us=%.1f node_setups=%u material_draws=%u no_ps=%u static=%u skinned=%u palette_hit=%u palette_miss=%u spawn_invalid=%u "
+                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u camera=%s\n%s",
+                 static_cast<unsigned long long>(render.frame), timing.unmaps, timing.unmaps_vs_material, timing.consumed_draws, timing.consumed_same_vs, timing.maps_material_vs,
+                 timing.pending_miss_at_unmap, (timing.node_lookups != 0 ? static_cast<double>(timing.node_probes) / timing.node_lookups : 0.0), timing.node_multi_cell, timing.palette_vs_c271x, timing.node_fallbacks, timing.fallback_hits, timing.late_index_builds, timing.index_records,
+                 static_cast<double>(timing.index_build) / ticks_per_us,
+                 node_setups,
+                 stats.material_draws, stats.no_ps_draws, stats.static_draws, stats.skinned_draws,
+                 stats.palette_hits, stats.palette_misses, stats.spawn_invalid, stats.unassociated_draws, stats.max_palette_delta,
+                 static_cast<unsigned long long>(render.frame_t0), static_cast<unsigned long long>(render.previous_t0), static_cast<int>(ring_advanced),
+                 render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count, camera.c_str(),
+                 render.lines.c_str());
+    std::fflush(capture_file);
+  }
+
+  render.previous_camera = render.current_camera;
+  render.has_previous_camera = render.has_current_camera;
+  render.has_current_camera = false;
+  render.candidate_count = 0;
+  render.leader = -1;
+  render.frame_vs_mask = 0;
+  render.eligible_votes = 0;
+  render.camera_settled = false;
+  render.previous_t0 = render.frame_t0;
+  render.frame_t0 = 0;
+  render.frame_t0_variants = 0;
+  render.stats = {};
+  render.timing = {};
+  render.lines.clear();
+  render.frame++;
+
+  const uint32_t next_generation = 1 - node_generation.load(std::memory_order_relaxed);
+  node_epochs[next_generation].fetch_add(1, std::memory_order_relaxed);
+  node_generation.store(next_generation, std::memory_order_relaxed);
+  // The generation workers just finished is now the "previous" one that this frame's draws look up.
+  const uint64_t build_start = (Diagnosing() ? __rdtsc() : 0);
+  const uint32_t indexed_records = BuildNodeIndex(1 - next_generation, &node_index);
+  late_index_valid = false;
+  late_index_builds = 0;
+  late_indexed_total = 0;
+  render.frame_diag = Diagnosing();
+  if (build_start != 0) {
+    render.timing.index_build = __rdtsc() - build_start;
+    render.timing.index_records = indexed_records;
+  }
+}
+
+inline void HandleDraw(reshade::api::command_list* cmd_list) {
+  render.motion_valid = false;
+  if (!capture_active.load(std::memory_order_relaxed) || cmd_list == nullptr || !LatchRenderThread()) return;
+  SyncFrame();
+  const CaptureMode mode = capture_mode.load(std::memory_order_relaxed);
+  if (mode == CaptureMode::kTrackOnly) return;
+
+  const auto vs_pipeline = renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::vertex_shader);
+  if (vs_pipeline.handle == 0) return;
+  const VsCacheEntry& cached = ResolveVs(vs_pipeline.handle);
+  if (cached.record < 0) return;
+
+  const BufferEntry* entry = render.bound_b0;
+  if (entry == nullptr) {
+    render.stats.unassociated_draws++;
+    return;
+  }
+  if (Diagnosing()) {
+    render.timing.consumed_draws++;
+    if (entry->unmap_vs_pipeline == vs_pipeline.handle) render.timing.consumed_same_vs++;
+  }
+  VsRecord& vs = vs_records[cached.record];
+  const bool has_ps = renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::pixel_shader).handle != 0;
+  const bool map_factor_set = AnyNonZero(entry->map_factor, 4);
+  const bool palette_set = AnyNonZero(entry->joint0, 12) && !Close12(entry->joint0, IDENTITY_3X4.data());
+  NodeLookup lookup = {};
+  // No c271 gate: constant-palette VS also draw with c271.x != 0 (168/192/216 in mvthrow) and still match nodes.
+  const bool node_lookup_wanted = palette_set && mode != CaptureMode::kNoNodeLookup;
+  const NodeRecord* node = (node_lookup_wanted ? FindNode(entry->joint0, &lookup) : nullptr);
+  if (node_lookup_wanted && Diagnosing()) {
+    render.timing.node_lookups++;
+    render.timing.node_probes += lookup.probes;
+    render.timing.node_multi_cell += lookup.multi_cell;
+    render.timing.node_fallbacks += lookup.used_fallback;
+    render.timing.fallback_hits += lookup.fallback_hit;
+    render.timing.late_index_builds = late_index_builds;
+  }
+  if (palette_set && entry->map_factor[0] != 0.f && Diagnosing()) {
+    constexpr std::array<uint32_t, 7> PALETTE_VS = {0x352689E4, 0x3C72D815, 0xD7D4A961, 0x18F42485, 0x0C423EBD, 0x7E2FAC94, 0xF69EEF57};
+    const uint32_t hash = vs.hash.load(std::memory_order_relaxed);
+    render.timing.palette_vs_c271x += std::find(PALETTE_VS.begin(), PALETTE_VS.end(), hash) != PALETTE_VS.end();
+  }
+
+  DrawMotion& motion = render.motion;
+  motion = {};
+  if (node != nullptr) {
+    motion.cls = DrawClass::kConstantPalette;
+    std::memcpy(motion.prev_joint0, node->prev_world, sizeof(motion.prev_joint0));
+    motion.prev_valid = node->prev_valid;
+  } else if (map_factor_set) {
+    motion.cls = DrawClass::kTextureSkinned;
+    motion.prev_valid = render.previous_t0 != 0;
+  } else {
+    motion.cls = DrawClass::kStatic;
+    motion.prev_valid = true;
+  }
+  render.motion_valid = true;
+  render.stats.material_draws++;
+
+  render.frame_vs_mask |= (1ull << cached.record);
+
+  // Depth-only draws (no PS) and VS that never read gXfViewProj must not vote for the camera or supply the matrix map.
+  if (has_ps) {
+    if (vs.view_proj_used && entry->has_camera && !render.camera_settled && mode != CaptureMode::kNoCameraVote) {
+      // Vote: the camera is the matrix most material draws with a PS carry in c0..c3 (the first draws can be fixed-camera overlays).
+      CameraCandidate* match = nullptr;
+      for (uint32_t i = 0; i < render.candidate_count; i++) {
+        if (std::memcmp(render.candidates[i].matrix.data(), entry->camera, sizeof(entry->camera)) == 0) match = &render.candidates[i];
+      }
+      if (match == nullptr) {
+        // When full, evict the weakest non-leader: cube-map probe faces (once per second) would otherwise lock out the scene camera.
+        uint32_t slot = render.candidate_count;
+        if (slot == MAX_CAMERA_CANDIDATES) {
+          slot = (render.leader == 0 ? 1 : 0);
+          for (uint32_t i = 0; i < MAX_CAMERA_CANDIDATES; i++) {
+            if (static_cast<int32_t>(i) != render.leader && render.candidates[i].votes < render.candidates[slot].votes) slot = i;
+          }
+        } else {
+          render.candidate_count++;
+        }
+        match = &render.candidates[slot];
+        std::memcpy(match->matrix.data(), entry->camera, sizeof(entry->camera));
+        match->votes = 0;
+      }
+      if (match != nullptr) {
+        match->votes++;
+        const auto index = static_cast<int32_t>(match - render.candidates.data());
+        if (render.leader < 0 || (index != render.leader && match->votes > render.candidates[render.leader].votes)) {
+          render.leader = index;
+          render.current_camera = match->matrix;
+          render.has_current_camera = true;
+          LogOnce(OneShot::kCamera, "camera leader changed: vs={:#010x} c0 row0=[{:.5g} {:.5g} {:.5g} {:.5g}]", vs.hash.load(std::memory_order_relaxed),
+                  entry->camera[0], entry->camera[1], entry->camera[2], entry->camera[3]);
+        }
+      }
+      // Settled: a leader with >= 64 votes and at least 4x the runner-up.
+      render.eligible_votes++;
+      uint32_t runner_up_votes = 0;
+      for (uint32_t i = 0; i < render.candidate_count; i++) {
+        if (static_cast<int32_t>(i) != render.leader) runner_up_votes = std::max(runner_up_votes, render.candidates[i].votes);
+      }
+      const uint32_t leader_votes = (render.leader >= 0 ? render.candidates[render.leader].votes : 0);
+      // No total-vote cap: cube-map probe faces come first and a cap ended the vote with a probe face leading (83/45 on probe frames).
+      render.camera_settled = leader_votes >= CAMERA_LEADER_MIN_VOTES && leader_votes >= 4 * runner_up_votes;
+    }
+    // c271 set means the draw samples the matrix map; static draws can leave a stale t0 bound.
+    if (map_factor_set && render.bound_t0 != 0) {
+      if (render.frame_t0 == 0) {
+        render.frame_t0 = render.bound_t0;
+        LogOnce(OneShot::kT0Captured, "first VS t0 SRV captured: {:#x} (vs={:#010x})", render.frame_t0, vs.hash.load(std::memory_order_relaxed));
+      } else if (render.frame_t0 != render.bound_t0) {
+        render.frame_t0_variants++;
+      }
+    }
+  }
+
+  if (!Diagnosing()) return;
+  FrameStats& stats = render.stats;
+  vs.draws++;
+  if (has_ps) {
+    vs.draws_with_ps++;
+  } else {
+    stats.no_ps_draws++;
+  }
+  switch (motion.cls) {
+    case DrawClass::kStatic:
+      stats.static_draws++;
+      break;
+    case DrawClass::kTextureSkinned:
+      stats.skinned_draws++;
+      break;
+    case DrawClass::kConstantPalette:
+      stats.palette_hits++;
+      vs.palette_hits++;
+      if (!motion.prev_valid) {
+        stats.spawn_invalid++;
+        vs.spawn_invalid++;
+      }
+      break;
+    case DrawClass::kNone:
+      break;
+  }
+  if (palette_set && node == nullptr) {
+    stats.palette_misses++;
+    vs.palette_misses++;
+  }
+  if (node != nullptr) {
+    const float delta = std::hypot(entry->joint0[3] - node->prev_world[3], entry->joint0[7] - node->prev_world[7], entry->joint0[11] - node->prev_world[11]);
+    stats.max_palette_delta = std::max(stats.max_palette_delta, delta);
+    if (palette_lines_enabled.load(std::memory_order_relaxed) && delta > PALETTE_LINE_MIN_DELTA && stats.palette_lines < MAX_PALETTE_LINES_PER_FRAME) {
+      stats.palette_lines++;
+      render.lines += std::format("  palette vs={:#010x} delta={:.5g} prev_valid={} has_ps={} t=[{:.5g} {:.5g} {:.5g}] prev_t=[{:.5g} {:.5g} {:.5g}]\n", vs.hash.load(std::memory_order_relaxed), delta,
+                                  motion.prev_valid, has_ps, entry->joint0[3], entry->joint0[7], entry->joint0[11], node->prev_world[3], node->prev_world[7],
+                                  node->prev_world[11]);
+    }
+  }
+}
+
+}  // namespace internal
+
+// Valid inside the draw event for material draws, nullptr otherwise. Capture's own draw handler (OnDraw / OnDrawIndexed) must
+// run first within the same event; consumers call it from the same handler chain after calling those.
+inline const DrawMotion* MotionForDraw(reshade::api::command_list*) {
+  return (internal::render.motion_valid && internal::OnRenderThread() ? &internal::render.motion : nullptr);
+}
+
+// VS t0 SRV that skinned material draws bound in the previous frame (matrix map ring); null handle if none.
+inline reshade::api::resource_view PrevMatrixMapView() {
+  return reshade::api::resource_view{internal::render.previous_t0};
+}
+
+// 16 floats (row-major as stored in c0..c3); nullptr until two consecutive frames have supplied a camera.
+inline const float* PrevViewProj() {
+  const bool ready = internal::render.has_previous_camera && internal::render.has_current_camera;
+  return (ready ? internal::render.previous_camera.data() : nullptr);
+}
+
+inline const float* CurViewProj() {
+  const bool ready = internal::render.has_previous_camera && internal::render.has_current_camera;
+  return (ready ? internal::render.current_camera.data() : nullptr);
+}
+
+inline bool IsMaterialVs(uint32_t hash) {
+  const auto records = std::span(internal::vs_records.data(), std::min(internal::vs_record_count, internal::MAX_VS_RECORDS));
+  return std::any_of(records.begin(), records.end(), [hash](const internal::VsRecord& record) { return record.hash.load(std::memory_order_relaxed) == hash; });
+}
+
+inline uint32_t MaterialDrawsLastFrame() {
+  return internal::material_draws_last_frame.load(std::memory_order_relaxed);
+}
+
+// Called when a multisampled scene target is created. The captured previous-frame data would be resolved wrongly, so the
+// feature disables itself for the rest of the session.
+inline void NotifyMultisampledScene(uint32_t samples) {
+  internal::msaa_disabled.store(true);
+  internal::UpdateCaptureActive();
+  internal::LogOnce(internal::OneShot::kMsaa, "MSAA scene target ({} samples) detected: motion vector capture disabled until restart", samples);
+}
+
+inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  internal::HandleDraw(cmd_list);
+  return false;
+}
+
+inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+  internal::HandleDraw(cmd_list);
+  return false;
+}
+
+// Only draw buffers mapped while a material VS is bound are recorded; the VS is bound before the engine maps the buffer for its draw.
+inline void OnMapBufferRegion(reshade::api::device*, reshade::api::resource resource, uint64_t, uint64_t, reshade::api::map_access, void** data) {
+  if (!internal::capture_active.load(std::memory_order_relaxed) || resource.handle == 0 || data == nullptr || *data == nullptr) return;
+  if (!internal::OnRenderThread()) return;
+  internal::SyncFrame();
+  if (internal::render.bound_vs_record < 0) return;
+  internal::render.timing.maps_material_vs++;
+  // This game is D3D11-only, so the ReShade resource handle is the native ID3D11Buffer (cheaper than get_resource_desc).
+  D3D11_BUFFER_DESC desc;
+  reinterpret_cast<ID3D11Buffer*>(resource.handle)->GetDesc(&desc);
+  if (desc.ByteWidth != internal::DRAW_BUFFER_SIZE) return;
+
+  internal::pending_maps[internal::pending_next++ % internal::PENDING_MAPS] = {.handle = resource.handle, .mapped = *data};
+  internal::LogOnce(internal::OneShot::kMapPointer, "map pointer recorded for a {}-byte buffer with a material VS bound: {}", internal::DRAW_BUFFER_SIZE, *data);
+}
+
+inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource resource) {
+  if (!internal::capture_active.load(std::memory_order_relaxed) || resource.handle == 0 || !internal::OnRenderThread()) return;
+  internal::SyncFrame();
+  const internal::CaptureMode mode = internal::capture_mode.load(std::memory_order_relaxed);
+  const bool diagnosing = internal::Diagnosing();
+  if (diagnosing) internal::render.timing.unmaps++;
+  if (internal::render.bound_vs_record < 0) return;
+  if (diagnosing) internal::render.timing.unmaps_vs_material++;
+
+  internal::PendingMap* pending = nullptr;
+  for (internal::PendingMap& candidate : internal::pending_maps) {
+    if (candidate.handle == resource.handle) pending = &candidate;
+  }
+  if (pending == nullptr) {
+    internal::render.timing.pending_miss_at_unmap++;
+    return;
+  }
+  if (mode == internal::CaptureMode::kTrackOnly) {
+    *pending = {};
+    return;
+  }
+
+  internal::BufferEntry& entry = internal::constant_ring[internal::constant_ring_next++ % internal::CONSTANT_RING_SIZE];
+  entry.handle = resource.handle;
+  entry.unmap_vs_pipeline = internal::render.bound_vs_pipeline;
+  const auto* bytes = static_cast<const uint8_t*>(pending->mapped);
+  std::memcpy(entry.joint0, bytes + internal::JOINT0_OFFSET, sizeof(entry.joint0));
+  std::memcpy(entry.map_factor, bytes + internal::MAP_FACTOR_OFFSET, sizeof(entry.map_factor));
+  // Every 8th buffer whose VS reads gXfViewProj is sampled for the camera vote.
+  entry.has_camera = false;
+  if (!internal::render.camera_settled && mode != internal::CaptureMode::kNoCameraVote && internal::vs_records[internal::render.bound_vs_record].view_proj_used &&
+      (internal::render.camera_unmaps++ & 7) == 0) {
+    std::memcpy(entry.camera, bytes + internal::CAMERA_OFFSET, sizeof(entry.camera));
+    entry.has_camera = true;
+  }
+  *pending = {};
+}
+
+// Tracks the vertex pipeline on the render thread: map and unmap only record buffers while a material VS is bound.
+inline void OnBindPipeline(reshade::api::command_list*, reshade::api::pipeline_stage stages, reshade::api::pipeline pipeline) {
+  if (!internal::capture_active.load(std::memory_order_relaxed)) return;
+  if ((stages & reshade::api::pipeline_stage::vertex_shader) == reshade::api::pipeline_stage{} || !internal::LatchRenderThread()) return;
+  internal::SyncFrame();
+  internal::render.bound_vs_pipeline = pipeline.handle;
+  internal::render.bound_vs_record = (pipeline.handle != 0 ? internal::ResolveVs(pipeline.handle).record : -1);
+}
+
+// VS b0 and t0 binds: remember which buffer entry and which matrix map the next draw uses.
+inline void OnPushDescriptors(reshade::api::command_list*, reshade::api::shader_stage stages, reshade::api::pipeline_layout, uint32_t,
+                              const reshade::api::descriptor_table_update& update) {
+  if (!internal::capture_active.load(std::memory_order_relaxed)) return;
+  if ((stages & reshade::api::shader_stage::vertex) == reshade::api::shader_stage{}) return;
+  if (update.binding != 0 || update.count == 0 || update.descriptors == nullptr || !internal::LatchRenderThread()) return;
+  internal::SyncFrame();
+  if (internal::capture_mode.load(std::memory_order_relaxed) == internal::CaptureMode::kTrackOnly) return;
+
+  switch (update.type) {
+    case reshade::api::descriptor_type::constant_buffer: {
+      const uint64_t buffer = static_cast<const reshade::api::buffer_range*>(update.descriptors)[0].buffer.handle;
+      internal::render.bound_b0 = nullptr;
+      for (uint32_t age = 1; age <= internal::CONSTANT_RING_SIZE && buffer != 0; age++) {
+        internal::BufferEntry& candidate = internal::constant_ring[(internal::constant_ring_next - age) % internal::CONSTANT_RING_SIZE];
+        if (candidate.handle == buffer) {
+          internal::render.bound_b0 = &candidate;
+          break;
+        }
+      }
+      internal::LogOnce(internal::OneShot::kVsB0Bind, "VS b0 bind seen: buffer {:#x}", buffer);
+      break;
+    }
+    case reshade::api::descriptor_type::shader_resource_view:
+      internal::render.bound_t0 = static_cast<const reshade::api::resource_view*>(update.descriptors)[0].handle;
+      break;
+    default:
+      break;
+  }
+}
+
+// Parses the DXBC reflection (RDEF) of each created vertex shader: material when b0 holds gXfViewProj at byte 0, gXfJointWorld at 816
+// and gXfMatrixMapFactor at 4336. Bounds-checked; anything unexpected means "not material".
+inline void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects,
+                           reshade::api::pipeline pipeline) {
+  if (pipeline.handle == 0 || subobjects == nullptr) return;
+  for (uint32_t s = 0; s < subobject_count; s++) {
+    if (subobjects[s].type != reshade::api::pipeline_subobject_type::vertex_shader || subobjects[s].count == 0 || subobjects[s].data == nullptr) continue;
+    const auto& shader = static_cast<const reshade::api::shader_desc*>(subobjects[s].data)[0];
+    const auto* base = static_cast<const uint8_t*>(shader.code);
+    const size_t size = shader.code_size;
+    if (base == nullptr || size < 36) return;
+
+    const auto read_u32 = [base, size](size_t offset, uint32_t* out) {
+      if (offset > size || size - offset < 4) return false;
+      std::memcpy(out, base + offset, 4);
+      return true;
+    };
+    const auto string_at = [base, size](size_t offset) {
+      if (offset >= size) return std::string_view();
+      const auto* text = reinterpret_cast<const char*>(base + offset);
+      return std::string_view(text, strnlen(text, size - offset));
+    };
+
+    uint32_t magic = 0;
+    uint32_t chunk_count = 0;
+    if (!read_u32(0, &magic) || magic != 0x43425844u || !read_u32(28, &chunk_count) || chunk_count > 64) return;
+    size_t rdef = 0;  // start of the RDEF chunk data; offsets inside it are relative to this
+    size_t rdef_end = 0;
+    for (uint32_t i = 0; i < chunk_count && rdef == 0; i++) {
+      uint32_t chunk_offset = 0;
+      uint32_t fourcc = 0;
+      uint32_t chunk_size = 0;
+      if (!read_u32(32 + i * 4, &chunk_offset) || !read_u32(chunk_offset, &fourcc) || !read_u32(chunk_offset + 4, &chunk_size)) return;
+      if (fourcc == 0x46454452u && chunk_offset + 8ull + chunk_size <= size) {
+        rdef = chunk_offset + 8;
+        rdef_end = rdef + chunk_size;
+      }
+    }
+    if (rdef == 0) return;
+
+    uint32_t buffer_count = 0;
+    uint32_t buffer_offset = 0;
+    uint32_t resource_count = 0;
+    uint32_t resource_offset = 0;
+    uint32_t rd11 = 0;
+    if (!read_u32(rdef, &buffer_count) || !read_u32(rdef + 4, &buffer_offset) || !read_u32(rdef + 8, &resource_count) ||
+        !read_u32(rdef + 12, &resource_offset) || buffer_count > 64 || resource_count > 256) {
+      return;
+    }
+    const size_t variable_size = (read_u32(rdef + 28, &rd11) && rd11 == 0x31314452u ? 40 : 24);  // SM5 adds texture/sampler fields
+
+    // Name of the cbuffer bound at b0.
+    std::string_view b0_name;
+    for (uint32_t i = 0; i < resource_count; i++) {
+      uint32_t name_offset = 0;
+      uint32_t type = 0;
+      uint32_t bind_point = 0;
+      const size_t entry = rdef + resource_offset + i * 32ull;
+      if (!read_u32(entry, &name_offset) || !read_u32(entry + 4, &type) || !read_u32(entry + 20, &bind_point)) return;
+      if (type == 0 && bind_point == 0) b0_name = string_at(rdef + name_offset);
+    }
+    if (b0_name.empty() || rdef_end > size) return;
+
+    for (uint32_t i = 0; i < buffer_count; i++) {
+      uint32_t name_offset = 0;
+      uint32_t variable_count = 0;
+      uint32_t variable_offset = 0;
+      const size_t buffer = rdef + buffer_offset + i * 24ull;
+      if (!read_u32(buffer, &name_offset) || !read_u32(buffer + 4, &variable_count) || !read_u32(buffer + 8, &variable_offset) || variable_count > 512) return;
+      if (string_at(rdef + name_offset) != b0_name) continue;
+
+      bool has_view_proj = false;
+      bool has_joint_world = false;
+      bool has_map_factor = false;
+      bool view_proj_used = false;
+      for (uint32_t v = 0; v < variable_count; v++) {
+        uint32_t variable_name = 0;
+        uint32_t start = 0;
+        uint32_t flags = 0;
+        const size_t variable = rdef + variable_offset + v * variable_size;
+        if (!read_u32(variable, &variable_name) || !read_u32(variable + 4, &start) || !read_u32(variable + 12, &flags)) return;
+        const std::string_view name = string_at(rdef + variable_name);
+        if (name == "gXfViewProj" && start == internal::VIEW_PROJ_BYTE_OFFSET) {
+          has_view_proj = true;
+          view_proj_used = (flags & internal::SVF_USED) != 0;
+        } else if (name == "gXfJointWorld" && start == internal::JOINT_WORLD_BYTE_OFFSET) {
+          has_joint_world = true;
+        } else if (name == "gXfMatrixMapFactor" && start == internal::MAP_FACTOR_BYTE_OFFSET) {
+          has_map_factor = true;
+        }
+      }
+      if (has_view_proj && has_joint_world && has_map_factor) {
+        internal::material_pipelines.insert_or_assign(pipeline.handle, internal::PipelineMaterial{.view_proj_used = view_proj_used});
+        internal::LogOnce(internal::OneShot::kMaterialPipeline, "first material VS pipeline {:#x}: gXfViewProj used={}", pipeline.handle, view_proj_used);
+      }
+      return;
+    }
+    return;
+  }
+}
+
+// Pipeline handles can be reused after destruction, which would leave a stale VS hash in the draw-time cache.
+inline void OnDestroyPipeline(reshade::api::device*, reshade::api::pipeline pipeline) {
+  internal::pipeline_epoch.fetch_add(1, std::memory_order_relaxed);
+  internal::material_pipelines.erase(pipeline.handle);
+}
+
+// Ablation measurement while the log is armed: AB_BLOCK_PRESENTS-present blocks cycle through the CaptureMode values (FULL first, OFF last). Everything here runs on the present
+// thread; the render thread is idle during OFF blocks, so the final per-VS table is read only after a closing OFF block.
+namespace internal {
+
+struct AbBucket {
+  double render_us;
+  double worker_us;
+  double interval_us;
+  uint32_t frames;
+};
+
+struct AbState {
+  bool running;
+  uint32_t interval;  // index of the interval that starts at the last present
+  bool has_sample;
+  int64_t last_qpc;
+  uint64_t last_render_cycles;
+  uint64_t last_worker_cycles;
+  HANDLE render_handle;
+  std::array<HANDLE, MAX_WORKER_THREADS> worker_handles;
+  AbBucket block;
+  std::array<AbBucket, ABLATION_MODES> totals;  // indexed by CaptureMode
+};
+inline AbState ab;
+
+inline uint64_t ThreadCycles(HANDLE thread) {
+  ULONG64 cycles = 0;
+  return (thread != nullptr && QueryThreadCycleTime(thread, &cycles) ? cycles : 0);
+}
+
+constexpr std::array<const char*, ABLATION_MODES> MODE_NAMES = {"FULL", "FULL-NODIAG", "NO-CAMERA-VOTE", "NO-NODE-LOOKUP", "TRACK-ONLY", "OFF"};
+
+inline CaptureMode AbModeForInterval(uint32_t interval) {
+  return static_cast<CaptureMode>((interval / AB_BLOCK_PRESENTS) % ABLATION_MODES);
+}
+
+inline void WriteAbBucket(const char* label, const AbBucket& bucket) {
+  const double frames = std::max<double>(bucket.frames, 1.0);
+  std::fprintf(capture_file, "%s frames=%u render_thread_us=%.1f worker_us=%.1f present_interval_us=%.1f\n", label, bucket.frames, bucket.render_us / frames,
+               bucket.worker_us / frames, bucket.interval_us / frames);
+}
+
+}  // namespace internal
+
+// Call once per present. Frame state is swapped on the render thread by SyncFrame; this only runs the A/B schedule (atomics and the log file).
+inline void OnPresent() {
+  using namespace internal;
+  InstallHooks();
+  LARGE_INTEGER qpc;
+  QueryPerformanceCounter(&qpc);
+  if (tsc_start == 0) {
+    qpc_start = qpc.QuadPart;
+    tsc_start = __rdtsc();
+  }
+
+  if (arm_requested.exchange(false) && !ab.running) {
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(CAPTURE_LOG_PATH).parent_path(), error);
+    if (fopen_s(&capture_file, CAPTURE_LOG_PATH, "w") != 0 || capture_file == nullptr) {
+      capture_file = nullptr;
+      reshade::log::message(reshade::log::level::warning, std::format("deadrising: mv cannot open {}", CAPTURE_LOG_PATH).c_str());
+    } else {
+      for (VsRecord& record : vs_records) {
+        record.draws = record.draws_with_ps = record.palette_hits = record.palette_misses = record.spawn_invalid = 0;
+      }
+      timing_sum = {};
+      timing_frames = 0;
+      sum_frame_material_draws = 0;
+      LARGE_INTEGER qpc_frequency;
+      QueryPerformanceFrequency(&qpc_frequency);
+      qpc_ticks_per_us = static_cast<double>(qpc_frequency.QuadPart) / 1e6;
+      const double elapsed_us = static_cast<double>(qpc.QuadPart - qpc_start) / qpc_ticks_per_us;
+      ticks_per_us = (elapsed_us > 1000.0 ? static_cast<double>(__rdtsc() - tsc_start) / elapsed_us : 1.0);
+      ab = {};
+      ab.running = true;
+      armed_presents.store(ARMED_PRESENTS);
+      ab_off.store(false);
+      capture_mode.store(CaptureMode::kFull);
+      UpdateCaptureActive();
+      reshade::log::message(reshade::log::level::info,
+                            std::format("deadrising: mv logger armed for {} presents ({} blocks of {}, FULL first), TSC rate {:.1f} ticks/us -> {}", ARMED_PRESENTS,
+                                        ARMED_PRESENTS / AB_BLOCK_PRESENTS, AB_BLOCK_PRESENTS, ticks_per_us, CAPTURE_LOG_PATH)
+                                .c_str());
+    }
+  }
+
+  if (ab.running) {
+    // Sample the cycle counters of the render thread and of every worker that ran the node hook.
+    const uint32_t render_id = render_thread_id.load(std::memory_order_relaxed);
+    if (ab.render_handle == nullptr && render_id != 0) ab.render_handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, render_id);
+    const uint32_t workers = std::min(worker_count.load(std::memory_order_relaxed), MAX_WORKER_THREADS);
+    uint64_t worker_cycles = 0;
+    for (uint32_t i = 0; i < workers; i++) {
+      if (ab.worker_handles[i] == nullptr) ab.worker_handles[i] = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, worker_nodes[i].thread_id.load(std::memory_order_relaxed));
+      worker_cycles += ThreadCycles(ab.worker_handles[i]);
+    }
+    const uint64_t render_cycles = ThreadCycles(ab.render_handle);
+
+    if (ab.has_sample) {
+      // The interval that just ended ran in the state chosen for it at the previous present; the first frames of a block are discarded.
+      const uint32_t interval = ab.interval;
+      const CaptureMode mode = AbModeForInterval(interval);
+      if (interval % AB_BLOCK_PRESENTS >= AB_DISCARD_FRAMES) {
+        const double render_us = static_cast<double>(render_cycles - ab.last_render_cycles) / ticks_per_us;
+        const double worker_us = static_cast<double>(worker_cycles - ab.last_worker_cycles) / ticks_per_us;
+        const double interval_us = static_cast<double>(qpc.QuadPart - ab.last_qpc) / qpc_ticks_per_us;
+        for (AbBucket* bucket : {&ab.block, &ab.totals[static_cast<size_t>(mode)]}) {
+          bucket->render_us += render_us;
+          bucket->worker_us += worker_us;
+          bucket->interval_us += interval_us;
+          bucket->frames++;
+        }
+      }
+      if ((interval + 1) % AB_BLOCK_PRESENTS == 0) {
+        WriteAbBucket(std::format("block {} {}", interval / AB_BLOCK_PRESENTS, MODE_NAMES[static_cast<size_t>(mode)]).c_str(), ab.block);
+        ab.block = {};
+      }
+      ab.interval++;
+    }
+    ab.has_sample = true;
+    ab.last_qpc = qpc.QuadPart;
+    ab.last_render_cycles = render_cycles;
+    ab.last_worker_cycles = worker_cycles;
+
+    if (ab.interval >= ARMED_PRESENTS) {
+      uint32_t table_draws = 0;
+      for (uint32_t i = 0; i < vs_record_count; i++) {
+        const VsRecord& vs = vs_records[i];
+        table_draws += vs.draws;
+        std::fprintf(capture_file, "vs %#010x: draws=%u with_ps=%u no_ps=%u uses_viewproj=%d palette_hit=%u palette_miss=%u spawn_invalid=%u\n", vs.hash.load(),
+                     vs.draws, vs.draws_with_ps, vs.draws - vs.draws_with_ps, static_cast<int>(vs.view_proj_used), vs.palette_hits, vs.palette_misses,
+                     vs.spawn_invalid);
+      }
+      const double full_frames = std::max<double>(timing_frames, 1.0);
+      std::fprintf(capture_file,
+                   "FULL frame counters (per printed frame): unmaps=%.0f unmaps_vs_material=%.0f consumed=%.0f consumed_same_vs=%.0f maps_material_vs=%.0f "
+                   "pending_miss_at_unmap=%.0f node_probe_avg=%.2f node_multi_cell=%.0f palette_vs_c271x=%.1f node_fallbacks=%.0f fallback_hits=%.0f late_index_builds=%.1f index_records=%.0f node_index_build_us=%.1f\n",
+                   timing_sum.unmaps / full_frames, timing_sum.unmaps_vs_material / full_frames, timing_sum.consumed_draws / full_frames,
+                   timing_sum.consumed_same_vs / full_frames, timing_sum.maps_material_vs / full_frames, timing_sum.pending_miss_at_unmap / full_frames,
+                   (timing_sum.node_lookups != 0 ? static_cast<double>(timing_sum.node_probes) / timing_sum.node_lookups : 0.0), timing_sum.node_multi_cell / full_frames,
+                   timing_sum.palette_vs_c271x / full_frames, timing_sum.node_fallbacks / full_frames, timing_sum.fallback_hits / full_frames, timing_sum.late_index_builds / full_frames,
+                   timing_sum.index_records / full_frames, static_cast<double>(timing_sum.index_build) / ticks_per_us / full_frames);
+      std::fprintf(capture_file, "totals: table_draws=%u sum_frame_material_draws=%llu\n", table_draws, static_cast<unsigned long long>(sum_frame_material_draws));
+      const AbBucket& off = ab.totals[static_cast<size_t>(CaptureMode::kOff)];
+      const double off_n = std::max<double>(off.frames, 1.0);
+      for (uint32_t mode = 0; mode < ABLATION_MODES; mode++) {
+        const AbBucket& bucket = ab.totals[mode];
+        const double n = std::max<double>(bucket.frames, 1.0);
+        WriteAbBucket(std::format("summary {}", MODE_NAMES[mode]).c_str(), bucket);
+        std::fprintf(capture_file, "summary %s minus OFF: render_thread_us=%+.1f worker_us=%+.1f present_interval_us=%+.1f\n", MODE_NAMES[mode], bucket.render_us / n - off.render_us / off_n,
+                     bucket.worker_us / n - off.worker_us / off_n, bucket.interval_us / n - off.interval_us / off_n);
+      }
+      std::fclose(capture_file);
+      capture_file = nullptr;
+      CloseHandle(ab.render_handle);
+      for (HANDLE handle : ab.worker_handles) {
+        if (handle != nullptr) CloseHandle(handle);
+      }
+      ab = {};
+      armed_presents.store(0);
+      ab_off.store(false);
+      ab_warmup.store(false);
+      capture_mode.store(CaptureMode::kFull);
+      UpdateCaptureActive();
+      reshade::log::message(reshade::log::level::info, "deadrising: mv logger finished");
+    } else {
+      // State for the interval that starts now: ON in even blocks.
+      const CaptureMode next = AbModeForInterval(ab.interval);
+      if (ab.interval % AB_BLOCK_PRESENTS == 0) {
+        // A new block: the render thread discards its frame state so modes do not inherit each other's.
+        capture_mode.store(next);
+        activation_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      ab_warmup.store(ab.interval % AB_BLOCK_PRESENTS < AB_DISCARD_FRAMES);
+      ab_off.store(next == CaptureMode::kOff);
+      UpdateCaptureActive();
+    }
+  }
+  frame_signal.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace deadrising_mv

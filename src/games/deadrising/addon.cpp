@@ -31,6 +31,7 @@
 #include "../../utils/swapchain.hpp"
 #include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
+#include "./mv_capture.hpp"
 #include "./shared.h"
 #include "./ui.hpp"
 
@@ -89,6 +90,7 @@ float force_anisotropy = 1.f;
 float shadow_resolution = 1.f;
 float dynamic_quality = 1.f;
 float lens_flares = 0.f;
+float mv_palette_lines = 0.f;
 float texture_sharpness = 1.f;
 float msaa_resolve = 1.f;
 
@@ -98,9 +100,10 @@ constexpr const char* COLOR_GRADING_SECTION = "PRISM Grading";
 constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
 constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
+constexpr const char* ADVANCED_SECTION = "Advanced";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 6> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 7> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
 
 // Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
@@ -639,6 +642,37 @@ settings_ui::Settings settings = {
         .labels = {"Game", "Smooth"},
     },
 
+    // Advanced
+    SectionHeader(ADVANCED_SECTION, "Diagnostics."),
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Log motion data",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Writes motion capture statistics for the next 600 presents (about 10 s) to re\\velocity\\runtime\\mvcap.txt. Diagnostic only.",
+        .on_change = []() { deadrising_mv::Arm(); },
+    },
+    new settings_ui::Setting{
+        .key = "MvPaletteLines",
+        .binding = &mv_palette_lines,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Log palette lines",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Adds a line per moving constant-palette object to the motion log. Off keeps the log from skewing timing.",
+        .labels = {"Off", "On"},
+        .on_change_value = [](float, float current) { deadrising_mv::SetPaletteLines(current == 1.f); },
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "Motion capture counters",
+        .section = ADVANCED_SECTION,
+        .on_draw = []() {
+          ImGui::TextUnformatted(std::format("Node setups last frame: {}  Material draws last frame: {}",
+                                             deadrising_mv::NodeSetupsLastFrame(), deadrising_mv::MaterialDrawsLastFrame()).c_str());
+          return false;
+        },
+    },
+
     // About
     SectionHeader(ABOUT_SECTION, "Credits and community."),
     new settings_ui::Setting{
@@ -852,6 +886,11 @@ bool OnCreateResource(reshade::api::device* device,
                       reshade::api::resource_desc& desc,
                       reshade::api::subresource_data* initial_data,
                       reshade::api::resource_usage initial_state) {
+  const bool is_scene_format = desc.texture.format == reshade::api::format::r16g16b16a16_float || desc.texture.format == reshade::api::format::r16g16b16a16_typeless;
+  if (desc.type == reshade::api::resource_type::texture_2d && is_scene_format && desc.texture.samples > 1u
+      && (desc.usage & reshade::api::resource_usage::render_target) != 0) {
+    deadrising_mv::NotifyMultisampledScene(desc.texture.samples);
+  }
   if (msaa_resolve != 1.f || device->get_api() != reshade::api::device_api::d3d11) return false;
   if (desc.type != reshade::api::resource_type::texture_2d) return false;
   if (desc.texture.format != reshade::api::format::r16g16b16a16_float && desc.texture.format != reshade::api::format::r16g16b16a16_typeless) return false;
@@ -915,6 +954,7 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
+  deadrising_mv::OnPresent();
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
                                dynamic_quality == 1.f, lens_flares == 1.f);
@@ -956,6 +996,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::draw>(deadrising_mv::OnDraw);
+      reshade::register_event<reshade::addon_event::draw_indexed>(deadrising_mv::OnDrawIndexed);
+      reshade::register_event<reshade::addon_event::map_buffer_region>(deadrising_mv::OnMapBufferRegion);
+      reshade::register_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
+      reshade::register_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
+      reshade::register_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::register_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
+      reshade::register_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
       reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::register_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
@@ -1025,6 +1073,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::draw>(deadrising_mv::OnDraw);
+      reshade::unregister_event<reshade::addon_event::draw_indexed>(deadrising_mv::OnDrawIndexed);
+      reshade::unregister_event<reshade::addon_event::map_buffer_region>(deadrising_mv::OnMapBufferRegion);
+      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
+      reshade::unregister_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
+      reshade::unregister_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::unregister_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
+      reshade::unregister_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::unregister_event<reshade::addon_event::resolve_texture_region>(OnResolveTextureRegion);
