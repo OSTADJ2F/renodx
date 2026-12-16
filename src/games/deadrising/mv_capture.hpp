@@ -140,7 +140,9 @@ struct FrameStats {
   uint32_t skipped_uses_prev;
   uint32_t rtv1_rebinds;
   uint32_t rtv1_verified;  // sampled main-pass draws whose native slot 1 is the MV RTV
-  uint32_t main_pass_draws;
+  uint32_t rtv1_unbind_blended;  // RTV1 dropped for a draw with RT0 blending enabled
+  uint32_t blended_draws;  // main-pass draws with RT0 blending enabled (no MV write)
+  uint32_t main_pass_draws;  // opaque main-pass draws
   uint32_t t2_pushes;
   uint32_t palette_lines;
   float max_palette_delta;
@@ -250,6 +252,8 @@ inline int64_t qpc_start = 0;
 inline double ticks_per_us = 0.0;
 inline double qpc_ticks_per_us = 1.0;
 inline std::FILE* capture_file = nullptr;
+// Set by OnPresent on the last frame of the last FULL block of an armed run; mv_targets.hpp copies the MV RT to staging at the next frame's first main-pass draw.
+inline std::atomic<bool> mv_evidence_requested = false;
 
 inline bool OnRenderThread() {
   return GetCurrentThreadId() == render_thread_id.load(std::memory_order_relaxed);
@@ -418,7 +422,7 @@ inline void SyncFrame() {
     std::fprintf(capture_file,
                  "frame %llu: unmaps=%u "
                  "unmaps_vs_material=%u consumed=%u consumed_same_vs=%u maps_material_vs=%u pending_miss_at_unmap=%u node_probe_avg=%.2f node_multi_cell=%u palette_vs_c271x=%u node_fallbacks=%u fallback_hits=%u late_index_builds=%u index_records=%u node_index_build_us=%.1f node_setups=%u material_draws=%u no_ps=%u static=%u skinned=%u palette_hit=%u palette_miss=%u spawn_invalid=%u "
-                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u delta_nonidentity=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
+                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u delta_nonidentity=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u rtv1_unbind_blended=%u blended_draws=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
                  static_cast<unsigned long long>(render.frame), timing.unmaps, timing.unmaps_vs_material, timing.consumed_draws, timing.consumed_same_vs, timing.maps_material_vs,
                  timing.pending_miss_at_unmap, (timing.node_lookups != 0 ? static_cast<double>(timing.node_probes) / timing.node_lookups : 0.0), timing.node_multi_cell, timing.palette_vs_c271x, timing.node_fallbacks, timing.fallback_hits, timing.late_index_builds, timing.index_records,
                  static_cast<double>(timing.index_build) / ticks_per_us,
@@ -427,7 +431,7 @@ inline void SyncFrame() {
                  stats.palette_hits, stats.palette_misses, stats.spawn_invalid, stats.unassociated_draws, stats.max_palette_delta,
                  static_cast<unsigned long long>(render.frame_t0), static_cast<unsigned long long>(render.previous_t0), static_cast<int>(ring_advanced),
                  render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count,
-                 stats.prev_writes, stats.delta_nonidentity, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
+                 stats.prev_writes, stats.delta_nonidentity, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.rtv1_unbind_blended, stats.blended_draws, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
                  camera.c_str(), render.lines.c_str());
     std::fflush(capture_file);
   }
@@ -1115,6 +1119,12 @@ inline void OnPresent() {
         // A new block: the render thread discards its frame state so modes do not inherit each other's.
         capture_mode.store(next);
         activation_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      // The block's last frame ended at this present: the last FULL block is the final one with capture on.
+      const uint32_t ended = ab.interval - 1;
+      if (ab.interval != 0 && AbModeForInterval(ended) == CaptureMode::kFull && ended % AB_BLOCK_PRESENTS == AB_BLOCK_PRESENTS - 1 &&
+          ended + ABLATION_MODES * AB_BLOCK_PRESENTS >= ARMED_PRESENTS) {
+        mv_evidence_requested.store(true, std::memory_order_relaxed);
       }
       ab_warmup.store(ab.interval % AB_BLOCK_PRESENTS < AB_DISCARD_FRAMES);
       ab_off.store(next == CaptureMode::kOff);

@@ -10,6 +10,7 @@
 #define SRC_DEADRISING_SHADOW_RECEIVER_HLSLI_
 
 #include "./shared.h"
+#include "./mv/mv_output.hlsli"
 
 #define ALBEDO_ALPHA_DISABLE 0
 #define ALBEDO_ALPHA_ENABLE  1
@@ -74,7 +75,31 @@ struct VS_OUTPUT_MAP {
   float2 texCoordMask : TEXCOORD3;
 #endif
 #endif
+#ifndef SHADOW_FILTER_GAME_ONLY
+  float4 mvCurClip : TEXCOORD14;
+  float4 mvPrevClip : TEXCOORD15;
+#endif
 };
+
+// Pixel output: the shadow color plus motion vectors (SV_Target1) from the VS TEXCOORD14/15 clip positions.
+#ifdef SHADOW_FILTER_GAME_ONLY
+#define PS_OUT float4
+#define PS_OUT_SEMANTIC : SV_Target
+#define SHADOW_RETURN(c) return (c)
+#else
+#define PS_OUT_SEMANTIC
+struct PS_OUT {
+  float4 color : SV_Target;
+  float4 mv : SV_Target1;
+};
+#define SHADOW_RETURN(c)                                           \
+  {                                                                \
+    PS_OUT o;                                                      \
+    o.color = (c);                                                 \
+    o.mv = float4(MvFromClip(I.mvCurClip, I.mvPrevClip), 0, 0);    \
+    return o;                                                      \
+  }
+#endif
 
 // The game's filter: 3x3 point taps -> four 2x2 windows, blended bilinearly.
 float PCF(Texture2D tex, SamplerState s, float3 center) {
@@ -210,7 +235,7 @@ float ShadowFilterPCFSoft(Texture2D tex, SamplerState s, float3 center) {
 #endif
 
 #ifdef SHADOW_PASS_LSM
-float4 main(VS_OUTPUT_MAP I) : SV_Target {
+PS_OUT main(VS_OUTPUT_MAP I) PS_OUT_SEMANTIC {
   float4 col;
   float dist = I.wPosition.w;
   if (dist < XfShadowMapRange.z) {
@@ -273,12 +298,12 @@ float4 main(VS_OUTPUT_MAP I) : SV_Target {
     col = float4(0, 0, 0, 0);
   }
 
-  return col;
+  SHADOW_RETURN(col);
 }
 #endif
 
 #ifdef SHADOW_PASS_SOFT
-float4 main(VS_OUTPUT_MAP I) : SV_Target {
+PS_OUT main(VS_OUTPUT_MAP I) PS_OUT_SEMANTIC {
   float4 col;
 
   float3 wn = normalize(I.wNormal);
@@ -322,12 +347,12 @@ float4 main(VS_OUTPUT_MAP I) : SV_Target {
   }
 #endif
 
-  return col;
+  SHADOW_RETURN(col);
 }
 #endif
 
 #ifdef SHADOW_PASS_SPOT
-float4 main(VS_OUTPUT_MAP I) : SV_Target {
+PS_OUT main(VS_OUTPUT_MAP I) PS_OUT_SEMANTIC {
   float4 col;
 
   float3 wn = normalize(I.wNormal);
@@ -380,12 +405,12 @@ float4 main(VS_OUTPUT_MAP I) : SV_Target {
   }
 #endif
 
-  return col;
+  SHADOW_RETURN(col);
 }
 #endif
 
 #ifdef SHADOW_PASS_SPOT_SOFT
-float4 main(VS_OUTPUT_MAP I) : SV_Target {
+PS_OUT main(VS_OUTPUT_MAP I) PS_OUT_SEMANTIC {
   float4 col;
   float3 wn = normalize(I.wNormal);
 #if (FUNC_SHADOW_CASTER == CASTER)
@@ -437,12 +462,12 @@ float4 main(VS_OUTPUT_MAP I) : SV_Target {
   }
 #endif
 
-  return col;
+  SHADOW_RETURN(col);
 }
 #endif
 
 #ifdef SHADOW_PASS_LSM_LIGHT
-float4 main(VS_OUTPUT_MAP I) : SV_Target {
+PS_OUT main(VS_OUTPUT_MAP I) PS_OUT_SEMANTIC {
   float4 col;
   float dist = I.wPosition.w;
   if (dist < XfShadowMapRange.z) {
@@ -490,7 +515,7 @@ float4 main(VS_OUTPUT_MAP I) : SV_Target {
     col = float4(0, 0, 0, 0);
   }
 
-  return col;
+  SHADOW_RETURN(col);
 }
 #endif
 

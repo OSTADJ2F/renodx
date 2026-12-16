@@ -84,6 +84,8 @@ enum class OneShot : uint32_t {
   kMvT2,
   kMvVerifyFirst,
   kMvVerifyLater,
+  kMvBlended,
+  kMvEvidence,
   kCount,
 };
 

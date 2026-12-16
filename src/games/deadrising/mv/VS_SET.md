@@ -36,3 +36,9 @@ Hashes seen on material VS in earlier captures. The list is not authoritative; t
 - Draws with no PS (depth-only) never supply the camera or the matrix map.
 - A skinned VS can hold non-zero junk at c51..c53 (seen on 0x384B3481). Constant-palette status requires a node-table match, never just non-zero constants.
 - No velocity-pass VS (0xCEEBA88A, 0x21855907, 0x7A442173) was checked; they run only with the game's Motion Blur on.
+
+## Pixel shaders
+
+- Every wrapped main-pass PS (XfMaterialStandard, XfMaterialShadowReceiver) reads TEXCOORD14/15 and writes `SV_Target1 = float4(MvFromClip(cur, prev), 0, 0)` (`mv/mv_output.hlsli`).
+- The XfMaterialStandard VS write SV_ClipDistance before TEXCOORD14/15, so the PS declares an unused `SV_ClipDistance0` input to put TEXCOORD14/15 on the same registers. `tools\verify_mv_ps.py` checks the link for every PS/VS pair.
+- XfMaterialStandard with MULTITEXTURE_GLASS: no MV (transparent). It is not wrapped and has no `SV_Target1`.

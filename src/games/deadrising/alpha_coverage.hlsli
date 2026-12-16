@@ -12,6 +12,7 @@
 #define SRC_DEADRISING_ALPHA_COVERAGE_HLSLI_
 
 #include "./shared.h"
+#include "./mv/mv_output.hlsli"
 
 #define LIGHTING_NONE        0
 #define LIGHTING_SH          1
@@ -273,9 +274,17 @@ void doLighting(
 
 }
 
+// Motion vectors (SV_Target1) from the VS TEXCOORD14/15 clip positions; glass is not wrapped (no MV, transparent).
+#if !defined(A2C_GAME_ONLY) && (FUNC_MULTITEXTURE != MULTITEXTURE_GLASS)
+#define MV_PS_OUTPUT
+#endif
+
 struct PS_OUTPUT
 {
 	float4 color0 : SV_Target;
+#ifdef MV_PS_OUTPUT
+	float4 mv : SV_Target1;
+#endif
 #ifndef A2C_GAME_ONLY
 	uint coverage : SV_Coverage;
 #endif
@@ -382,6 +391,13 @@ struct PS_INPUT
 			#endif
 		#endif
 	#endif
+#endif
+#ifdef MV_PS_OUTPUT
+	// The VS writes SV_ClipDistance before TEXCOORD14/15, so it takes the register between the original inputs and the
+	// motion clip positions; the PS reads it (never used for anything) so TEXCOORD14/15 land on the VS registers.
+	float		mvClipPad:			SV_ClipDistance0;
+	float4		mvCurClip:			TEXCOORD14;
+	float4		mvPrevClip:			TEXCOORD15;
 #endif
 };
 
@@ -617,6 +633,9 @@ PS_OUTPUT main(PS_INPUT I)
 	}
 
 	O.color0 = float4(lerp(albedoFactor + specularFactor,gXfFogColor,fogfactor),albedo.a * alpha);
+#ifdef MV_PS_OUTPUT
+	O.mv = float4(MvFromClip(I.mvCurClip, I.mvPrevClip), 0, 0);
+#endif
 #endif
 
 	return O;
