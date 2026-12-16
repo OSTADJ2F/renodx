@@ -29,6 +29,7 @@
 #include "../../utils/data.hpp"
 #include "../../utils/pipeline.hpp"
 #include "../../utils/state.hpp"
+#include "./mv_gpu_timing.hpp"
 #include "./mv_hooks.hpp"
 
 // Render-thread half of the motion vector capture. All D3D11 draws come from one thread on the immediate context, and each
@@ -57,7 +58,6 @@ constexpr float CAMERA_RESET_DEGREES = 30.f;
 constexpr uint32_t SVF_USED = 2;
 constexpr uint32_t MAX_VS_RECORDS = 64;
 constexpr uint32_t AB_BLOCK_PRESENTS = 30;
-constexpr uint32_t ABLATION_MODES = 6;
 constexpr uint32_t CAMERA_LEADER_MIN_VOTES = 64;
 constexpr uint32_t AB_DISCARD_FRAMES = 2;
 constexpr uint32_t MAX_CAMERA_CANDIDATES = 4;
@@ -143,6 +143,7 @@ struct FrameStats {
   uint32_t delta_nonidentity;  // gXfPrevWorld deltas written that differ from identity
   uint32_t skipped_uses_prev;
   uint32_t rtv1_rebinds;
+  uint32_t blend_queries;  // OMGetBlendState calls for main-pass draws
   uint32_t rtv1_verified;  // sampled main-pass draws whose native slot 1 is the MV RTV
   uint32_t rtv1_unbind_blended;  // RTV1 dropped for a draw with RT0 blending enabled
   uint32_t blended_draws;  // main-pass draws with RT0 blending enabled (no MV write)
@@ -181,6 +182,10 @@ struct FrameTiming {
   uint32_t index_records;  // records in the node index built at this frame's swap
   uint32_t late_index_builds;
   uint64_t index_build;  // ticks the build took
+  // Summed over the printed frames from FrameStats.
+  uint32_t blend_queries;
+  uint32_t rtv1_rebinds;
+  uint32_t b0_writes;
 };
 
 struct CameraCandidate {
@@ -257,7 +262,6 @@ inline std::array<VsRecord, MAX_VS_RECORDS> vs_records;
 inline uint32_t vs_record_count = 0;
 inline renodx::utils::data::ParallelFlatHashMap<uint64_t, PipelineMaterial, std::shared_mutex> material_pipelines;
 inline std::atomic<uint32_t> pipeline_epoch = 1;
-inline std::atomic<uint32_t> render_thread_id = 0;
 // Thread of the latest draw while capture is active; OnPresent re-latches the render thread when it differs for two presents in a row.
 inline std::atomic<uint32_t> last_draw_thread = 0;
 inline uint32_t node_setups_seen = 0;
@@ -504,10 +508,13 @@ inline void SyncFrame() {
     timing_sum.late_index_builds += timing.late_index_builds;
     timing_sum.index_records += timing.index_records;
     timing_sum.index_build += timing.index_build;
+    timing_sum.blend_queries += stats.blend_queries;
+    timing_sum.rtv1_rebinds += stats.rtv1_rebinds;
+    timing_sum.b0_writes += stats.prev_writes;
     std::fprintf(capture_file,
                  "frame %llu: unmaps=%u "
                  "unmaps_vs_material=%u consumed=%u consumed_same_vs=%u maps_material_vs=%u pending_miss_at_unmap=%u node_probe_avg=%.2f node_multi_cell=%u palette_vs_c271x=%u node_fallbacks=%u fallback_hits=%u late_index_builds=%u index_records=%u node_index_build_us=%.1f node_setups=%u material_draws=%u no_ps=%u static=%u skinned=%u palette_hit=%u palette_miss=%u spawn_invalid=%u "
-                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u delta_nonidentity=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u rtv1_unbind_blended=%u blended_draws=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
+                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u delta_nonidentity=%u skipped_uses_prev=%u rtv1_rebinds=%u blend_queries=%u b0_writes=%u rtv1_verified=%u rtv1_unbind_blended=%u blended_draws=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
                  static_cast<unsigned long long>(render.frame), timing.unmaps, timing.unmaps_vs_material, timing.consumed_draws, timing.consumed_same_vs, timing.maps_material_vs,
                  timing.pending_miss_at_unmap, (timing.node_lookups != 0 ? static_cast<double>(timing.node_probes) / timing.node_lookups : 0.0), timing.node_multi_cell, timing.palette_vs_c271x, timing.node_fallbacks, timing.fallback_hits, timing.late_index_builds, timing.index_records,
                  static_cast<double>(timing.index_build) / ticks_per_us,
@@ -516,7 +523,7 @@ inline void SyncFrame() {
                  stats.palette_hits, stats.palette_misses, stats.spawn_invalid, stats.unassociated_draws, stats.max_palette_delta,
                  static_cast<unsigned long long>(render.frame_t0), static_cast<unsigned long long>(render.previous_t0), static_cast<int>(ring_advanced),
                  render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count,
-                 stats.prev_writes, stats.delta_nonidentity, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.rtv1_unbind_blended, stats.blended_draws, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
+                 stats.prev_writes, stats.delta_nonidentity, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.blend_queries, stats.prev_writes, stats.rtv1_verified, stats.rtv1_unbind_blended, stats.blended_draws, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
                  camera.c_str(), render.lines.c_str());
     std::fflush(capture_file);
   }
@@ -563,8 +570,6 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
   last_draw_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
   if (!LatchRenderThread()) return;
   SyncFrame();
-  const CaptureMode mode = capture_mode.load(std::memory_order_relaxed);
-  if (mode == CaptureMode::kTrackOnly) return;
 
   const auto vs_pipeline = renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::vertex_shader);
   if (vs_pipeline.handle == 0) return;
@@ -602,7 +607,7 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
   // Depth-only draws (no PS) and VS that never read gXfViewProj must not vote for the camera or supply the matrix map.
   if (has_ps) {
     const bool diag_candidates = candidate_diag.load(std::memory_order_relaxed);
-    if (vs.view_proj_used && entry->has_camera && (diag_candidates || !render.camera_settled) && mode != CaptureMode::kNoCameraVote) {
+    if (vs.view_proj_used && entry->has_camera && (diag_candidates || !render.camera_settled)) {
       // Vote: the camera is the matrix most material draws with a PS carry in c0..c3 (the first draws can be fixed-camera overlays).
       CameraCandidate* match = nullptr;
       for (uint32_t i = 0; i < render.candidate_count; i++) {
@@ -766,7 +771,6 @@ inline void OnMapBufferRegion(reshade::api::device*, reshade::api::resource reso
 inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource resource) {
   if (!internal::capture_active.load(std::memory_order_relaxed) || resource.handle == 0 || !internal::OnRenderThread()) return;
   internal::SyncFrame();
-  const internal::CaptureMode mode = internal::capture_mode.load(std::memory_order_relaxed);
   const bool diagnosing = internal::Diagnosing();
   if (diagnosing) internal::render.timing.unmaps++;
   if (internal::render.bound_vs_record < 0) return;
@@ -780,11 +784,6 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
     internal::render.timing.pending_miss_at_unmap++;
     return;
   }
-  if (mode == internal::CaptureMode::kTrackOnly) {
-    *pending = {};
-    return;
-  }
-
   internal::BufferEntry& entry = internal::constant_ring[internal::constant_ring_next++ % internal::CONSTANT_RING_SIZE];
   entry.handle = resource.handle;
   entry.unmap_vs_pipeline = internal::render.bound_vs_pipeline;
@@ -795,7 +794,7 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   // Every 8th buffer whose VS reads gXfViewProj is sampled for the camera vote.
   entry.has_camera = false;
   const bool diag_candidates = internal::candidate_diag.load(std::memory_order_relaxed);
-  if ((diag_candidates || !internal::render.camera_settled) && mode != internal::CaptureMode::kNoCameraVote && vs.view_proj_used && ((internal::render.camera_unmaps++ & 7) == 0 || diag_candidates)) {
+  if ((diag_candidates || !internal::render.camera_settled) && vs.view_proj_used && ((internal::render.camera_unmaps++ & 7) == 0 || diag_candidates)) {
     std::memcpy(entry.camera, bytes + internal::CAMERA_OFFSET, sizeof(entry.camera));
     entry.has_camera = true;
   }
@@ -804,9 +803,8 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   entry.palette_set = internal::AnyNonZero(entry.joint0, 12) && !internal::Close12(entry.joint0, internal::IDENTITY_3X4.data());
   internal::NodeLookup lookup = {};
   // No c271 gate: constant-palette VS also draw with c271.x != 0 (168/192/216 in mvthrow) and still match nodes.
-  const bool node_lookup_wanted = entry.palette_set && mode != internal::CaptureMode::kNoNodeLookup;
-  entry.node = (node_lookup_wanted ? internal::FindNode(entry.joint0, &lookup) : nullptr);
-  if (node_lookup_wanted && diagnosing) {
+  entry.node = (entry.palette_set ? internal::FindNode(entry.joint0, &lookup) : nullptr);
+  if (entry.palette_set && diagnosing) {
     internal::FrameTiming& timing = internal::render.timing;
     timing.node_lookups++;
     timing.node_probes += lookup.probes;
@@ -831,7 +829,8 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   if (vs.is_velocity_vs) {
     internal::render.stats.skipped_uses_prev++;
     internal::LogOnce(internal::OneShot::kSkippedUsesPrev, "VS {:#010x} skipped by rule gXfVelocityFactor used (RDEF c287): its b0 is not written", vs.hash.load(std::memory_order_relaxed));
-  } else {
+  } else if (internal::capture_mode.load(std::memory_order_relaxed) != internal::CaptureMode::kCaptureOnly) {
+    // CAPTURE-ONLY classifies the draw but leaves the previous-frame constants unwritten.
     // gXfPrevWorld (c32..c34), gXfPrevViewProj (c43..c46) and gXfTestParam (c49), unwritten in the main pass. The shader sees the class as 0 static, 1 skinned, 2 constant palette.
     // gXfPrevWorld holds the delta D with prev_pos = D * cur_world_pos: prevJoint0 * inverse(curJoint0) for a constant palette with a previous pose, identity otherwise.
     std::array<float, 12> delta = internal::IDENTITY_3X4;
@@ -877,8 +876,6 @@ inline void OnPushDescriptors(reshade::api::command_list*, reshade::api::shader_
     internal::render.vs_t2_dirty = true;
   }
   if (update.binding != 0) return;
-  if (internal::capture_mode.load(std::memory_order_relaxed) == internal::CaptureMode::kTrackOnly) return;
-
   switch (update.type) {
     case reshade::api::descriptor_type::constant_buffer: {
       const uint64_t buffer = static_cast<const reshade::api::buffer_range*>(update.descriptors)[0].buffer.handle;
@@ -1048,7 +1045,7 @@ inline uint64_t ThreadCycles(HANDLE thread) {
   return (thread != nullptr && QueryThreadCycleTime(thread, &cycles) ? cycles : 0);
 }
 
-constexpr std::array<const char*, ABLATION_MODES> MODE_NAMES = {"FULL", "FULL-NODIAG", "NO-CAMERA-VOTE", "NO-NODE-LOOKUP", "TRACK-ONLY", "OFF"};
+constexpr std::array<const char*, ABLATION_MODES> MODE_NAMES = {"FULL", "FULL-NODIAG", "NO-FILL", "NO-RTV1", "CAPTURE-ONLY", "OFF"};
 
 inline CaptureMode AbModeForInterval(uint32_t interval) {
   return static_cast<CaptureMode>((interval / AB_BLOCK_PRESENTS) % ABLATION_MODES);
@@ -1109,6 +1106,10 @@ inline void OnPresent() {
       const double elapsed_us = static_cast<double>(qpc.QuadPart - qpc_start) / qpc_ticks_per_us;
       ticks_per_us = (elapsed_us > 1000.0 ? static_cast<double>(__rdtsc() - tsc_start) / elapsed_us : 1.0);
       ab = {};
+      gpu_timing.next_mode.store(static_cast<uint32_t>(CaptureMode::kFull));
+      gpu_timing.next_counted.store(false);
+      gpu_timing.reset_requested.store(true);
+      gpu_timing.armed.store(true);
       ab.running = true;
       armed_presents.store(ARMED_PRESENTS);
       ab_off.store(false);
@@ -1171,22 +1172,41 @@ inline void OnPresent() {
       const double full_frames = std::max<double>(timing_frames, 1.0);
       std::fprintf(capture_file,
                    "FULL frame counters (per printed frame): unmaps=%.0f unmaps_vs_material=%.0f consumed=%.0f consumed_same_vs=%.0f maps_material_vs=%.0f "
-                   "pending_miss_at_unmap=%.0f node_probe_avg=%.2f node_multi_cell=%.0f palette_vs_c271x=%.1f node_fallbacks=%.0f fallback_hits=%.0f late_index_builds=%.1f index_records=%.0f node_index_build_us=%.1f\n",
+                   "pending_miss_at_unmap=%.0f node_probe_avg=%.2f node_multi_cell=%.0f palette_vs_c271x=%.1f node_fallbacks=%.0f fallback_hits=%.0f late_index_builds=%.1f index_records=%.0f node_index_build_us=%.1f blend_queries=%.1f rtv1_rebinds=%.2f b0_writes=%.1f\n",
                    timing_sum.unmaps / full_frames, timing_sum.unmaps_vs_material / full_frames, timing_sum.consumed_draws / full_frames,
                    timing_sum.consumed_same_vs / full_frames, timing_sum.maps_material_vs / full_frames, timing_sum.pending_miss_at_unmap / full_frames,
                    (timing_sum.node_lookups != 0 ? static_cast<double>(timing_sum.node_probes) / timing_sum.node_lookups : 0.0), timing_sum.node_multi_cell / full_frames,
                    timing_sum.palette_vs_c271x / full_frames, timing_sum.node_fallbacks / full_frames, timing_sum.fallback_hits / full_frames, timing_sum.late_index_builds / full_frames,
-                   timing_sum.index_records / full_frames, static_cast<double>(timing_sum.index_build) / ticks_per_us / full_frames);
+                   timing_sum.index_records / full_frames, static_cast<double>(timing_sum.index_build) / ticks_per_us / full_frames,
+                   timing_sum.blend_queries / full_frames, timing_sum.rtv1_rebinds / full_frames, timing_sum.b0_writes / full_frames);
       std::fprintf(capture_file, "totals: table_draws=%u sum_frame_material_draws=%llu\n", table_draws, static_cast<unsigned long long>(sum_frame_material_draws));
       const AbBucket& off = ab.totals[static_cast<size_t>(CaptureMode::kOff)];
       const double off_n = std::max<double>(off.frames, 1.0);
+      const GpuBucket& gpu_off = gpu_timing.totals[static_cast<size_t>(CaptureMode::kOff)];
+      const double gpu_off_n = std::max<double>(gpu_off.frames, 1.0);
+      const double gpu_off_fill_n = std::max<double>(gpu_off.fill_frames, 1.0);
+      const GpuBucket& gpu_capture_only = gpu_timing.totals[static_cast<size_t>(CaptureMode::kCaptureOnly)];
+      const double capture_only_main_n = std::max<double>(gpu_capture_only.main_frames, 1.0);
       for (uint32_t mode = 0; mode < ABLATION_MODES; mode++) {
         const AbBucket& bucket = ab.totals[mode];
         const double n = std::max<double>(bucket.frames, 1.0);
         WriteAbBucket(std::format("summary {}", MODE_NAMES[mode]).c_str(), bucket);
         std::fprintf(capture_file, "summary %s minus OFF: render_thread_us=%+.1f worker_us=%+.1f present_interval_us=%+.1f\n", MODE_NAMES[mode], bucket.render_us / n - off.render_us / off_n,
                      bucket.worker_us / n - off.worker_us / off_n, bucket.interval_us / n - off.interval_us / off_n);
+        const GpuBucket& gpu_bucket = gpu_timing.totals[mode];
+        const double gpu_n = std::max<double>(gpu_bucket.frames, 1.0);
+        const double main_n = std::max<double>(gpu_bucket.main_frames, 1.0);
+        const double fill_n = std::max<double>(gpu_bucket.fill_frames, 1.0);
+        std::fprintf(capture_file, "summary %s gpu: frames=%u gpu_frame_us=%.1f gpu_main_us=%.1f (frames=%u) gpu_fill_us=%.1f (frames=%u)\n", MODE_NAMES[mode], gpu_bucket.frames,
+                     gpu_bucket.frame_us / gpu_n, gpu_bucket.main_us / main_n, gpu_bucket.main_frames, gpu_bucket.fill_us / fill_n, gpu_bucket.fill_frames);
+        const double main_vs_capture_only = gpu_bucket.main_us / main_n - gpu_capture_only.main_us / capture_only_main_n;
+        std::fprintf(capture_file, "summary %s gpu minus OFF: gpu_frame_us=%+.1f gpu_fill_us=%+.1f; gpu_main_us minus CAPTURE-ONLY=%+.1f (OFF has no main-pass start: gpu_main_us n/a)\n",
+                     MODE_NAMES[mode], gpu_bucket.frame_us / gpu_n - gpu_off.frame_us / gpu_off_n, gpu_bucket.fill_us / fill_n - gpu_off.fill_us / gpu_off_fill_n, main_vs_capture_only);
       }
+      std::fprintf(capture_file, "gpu timing: disjoint_ever_reported=%d slots_read=%u slots_dropped=%u\n", static_cast<int>(gpu_timing.disjoint_seen), gpu_timing.slots_read,
+                   gpu_timing.slots_dropped);
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: mv gpu timing disjoint ever reported: {} ({} slots read, {} dropped)", gpu_timing.disjoint_seen,
+                                                                   gpu_timing.slots_read, gpu_timing.slots_dropped).c_str());
       const float delta_max = delta_max_deviation.load(std::memory_order_relaxed);
       std::fprintf(capture_file, "delta_max_deviation=%.6g\n", delta_max);
       reshade::log::message(reshade::log::level::info, std::format("deadrising: mv gXfPrevWorld delta max |D - I| this arm = {:.6g}", delta_max).c_str());
@@ -1197,6 +1217,7 @@ inline void OnPresent() {
         if (handle != nullptr) CloseHandle(handle);
       }
       ab = {};
+      gpu_timing.armed.store(false);
       armed_presents.store(0);
       ab_off.store(false);
       ab_warmup.store(false);
@@ -1218,11 +1239,14 @@ inline void OnPresent() {
         mv_evidence_requested.store(true, std::memory_order_relaxed);
       }
       ab_warmup.store(ab.interval % AB_BLOCK_PRESENTS < AB_DISCARD_FRAMES);
+      gpu_timing.next_mode.store(static_cast<uint32_t>(next));
+      gpu_timing.next_counted.store(ab.interval % AB_BLOCK_PRESENTS >= AB_DISCARD_FRAMES);
       ab_off.store(next == CaptureMode::kOff);
       UpdateCaptureActive();
     }
   }
   frame_signal.fetch_add(1, std::memory_order_relaxed);
+  gpu_timing.present_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace deadrising_mv

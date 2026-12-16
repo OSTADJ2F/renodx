@@ -69,7 +69,11 @@ bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
 
 // Post chain draws that carry the motion vector work (it must not depend on the bloom path, which differs indoors and outdoors).
 void OnDepthResolveDrawn(reshade::api::command_list* cmd_list) {
+  const bool d3d11 = cmd_list->get_device()->get_api() == reshade::api::device_api::d3d11;
+  auto* context = (d3d11 ? reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()) : nullptr);
+  deadrising_mv::GpuTimestamp(context, deadrising_mv::internal::GpuStamp::kDepthResolved);
   deadrising_mv::RunFill(cmd_list);
+  deadrising_mv::GpuTimestamp(context, deadrising_mv::internal::GpuStamp::kFillEnd);
   deadrising_mv::OnPairFillPoint(cmd_list);
 }
 
@@ -1170,7 +1174,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-    for (const auto& table : {std::span<const StaticShader>(MV_VS_ALIASES), std::span<const StaticShader>(GENERATED_SHADERS)}) {
+    // Ini-only restart A/B for the VS replacement cost: MvShadersAtLoad=0 under [renodx-deadrising-ui] skips the motion vector VS aliases.
+    int mv_shaders_at_load = 1;
+    reshade::get_config_value(nullptr, UI_CONFIG_SECTION, "MvShadersAtLoad", mv_shaders_at_load);
+    if (mv_shaders_at_load == 0) {
+      reshade::log::message(reshade::log::level::info,
+                            "deadrising: mv MvShadersAtLoad=0: the motion vector VS replacements are not registered; the PS still declare TEXCOORD14/15 inputs, which stay unmatched");
+    }
+    const std::span<const StaticShader> mv_vs_tables = (mv_shaders_at_load != 0 ? std::span<const StaticShader>(MV_VS_ALIASES) : std::span<const StaticShader>());
+    for (const auto& table : {mv_vs_tables, std::span<const StaticShader>(GENERATED_SHADERS)}) {
       for (const auto& shader : table) {
         custom_shaders.emplace(shader.hash, renodx::mods::shader::CreateCustomShader(shader.hash, shader.code));
       }

@@ -305,6 +305,12 @@ namespace internal {
 inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
   if (!IsMainPassDraw(cmd_list)) return;
   reshade::api::device* device = cmd_list->get_device();
+  if (device->get_api() == reshade::api::device_api::d3d11) {
+    GpuTimestamp(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), GpuStamp::kMainBegin);
+  }
+  // NO-RTV1 and CAPTURE-ONLY (ablation) skip everything below: target creation, clear, RTV1 bind/unbind, blend query and the t2 push.
+  const CaptureMode mode = capture_mode.load(std::memory_order_relaxed);
+  if (mode == CaptureMode::kNoRtv1 || mode == CaptureMode::kCaptureOnly) return;
   const uint32_t width = back_buffer_width.load(std::memory_order_relaxed);
   const uint32_t height = back_buffer_height.load(std::memory_order_relaxed);
 
@@ -369,6 +375,7 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
   // Blended draws (transparents, particles) must not write MVs: drop RTV1 for them; the next opaque draw rebinds it.
   bool blended = false;
   if (device->get_api() == reshade::api::device_api::d3d11) {
+    render.stats.blend_queries++;
     ID3D11BlendState* blend_state = nullptr;
     reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native())->OMGetBlendState(&blend_state, nullptr, nullptr);
     if (blend_state != nullptr) {
@@ -443,6 +450,7 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
 }  // namespace internal
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  GpuFrameBoundaryOnDraw(cmd_list);
   internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);
   internal::HandleMainPassDraw(cmd_list);
@@ -450,6 +458,7 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uin
 }
 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+  GpuFrameBoundaryOnDraw(cmd_list);
   internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);
   internal::HandleMainPassDraw(cmd_list);

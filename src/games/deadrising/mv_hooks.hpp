@@ -55,6 +55,7 @@ constexpr uint32_t NODES_PER_THREAD = 1024;  // per generation
 constexpr uint32_t NODE_INDEX_SLOTS = 2 * MAX_WORKER_THREADS * NODES_PER_THREAD;  // load factor <= 50%
 constexpr float MATCH_TOLERANCE = 1e-4f;
 constexpr uint32_t ARMED_PRESENTS = 900;
+constexpr uint32_t ABLATION_MODES = 6;  // CaptureMode values; ARMED_PRESENTS / AB_BLOCK_PRESENTS blocks = 5 per mode
 constexpr const char* CAPTURE_LOG_PATH = R"(C:\Stuff\RenoDX\deadrising\re\velocity\runtime\mvcap.txt)";
 
 // Translation first: it rejects almost every non-matching node on the first compare.
@@ -132,6 +133,7 @@ inline std::array<std::atomic<bool>, static_cast<size_t>(OneShot::kCount)> one_s
 
 // capture_active is the single flag every hot path tests: capture runs while enabled (or armed for diagnostics) unless MSAA
 // disabled the feature.
+inline std::atomic<uint32_t> render_thread_id = 0;
 inline std::atomic<bool> capture_active = false;
 inline std::atomic<bool> capture_enabled = false;
 inline std::atomic<bool> msaa_disabled = false;
@@ -146,7 +148,9 @@ inline std::atomic<bool> ab_warmup = false;  // ablation: the current frame is o
 inline std::atomic<bool> ab_off = false;  // ablation measurement: capture forced off during OFF blocks
 
 // Ablation modes, cycled per block while the log is armed (see mv_capture.hpp). kFull is the normal behavior.
-enum class CaptureMode : uint32_t { kFull, kFullNoDiag, kNoCameraVote, kNoNodeLookup, kTrackOnly, kOff };
+// kFull: everything, diagnostics on. kFullNoDiag: production. kNoFill: no fill pass. kNoRtv1: capture and b0 writes, no RTV1 work (bind, clear, blend query, t2 push) and no fill.
+// kCaptureOnly: capture only (no b0 writes, no RTV1, no fill). kOff: feature fully inactive.
+enum class CaptureMode : uint32_t { kFull, kFullNoDiag, kNoFill, kNoRtv1, kCaptureOnly, kOff };
 inline std::atomic<CaptureMode> capture_mode = CaptureMode::kFull;
 
 template <typename... Args>

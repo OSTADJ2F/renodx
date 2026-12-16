@@ -150,6 +150,9 @@ inline reshade::api::resource_view FinalMvView() {
 inline bool RunFill(reshade::api::command_list* cmd_list) {
   using namespace internal;
   if (!capture_active.load(std::memory_order_relaxed) || !OnRenderThread() || fill.attempt_frame == render.frame) return false;
+  // Ablation modes without the fill pass.
+  const CaptureMode mode = capture_mode.load(std::memory_order_relaxed);
+  if (mode == CaptureMode::kNoFill || mode == CaptureMode::kNoRtv1 || mode == CaptureMode::kCaptureOnly) return false;
   reshade::api::device* device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d11) return false;
   if (mv_target.failed || mv_target.device != device || mv_target.resource.handle == 0 || render.main_pass_frame != render.frame) {
