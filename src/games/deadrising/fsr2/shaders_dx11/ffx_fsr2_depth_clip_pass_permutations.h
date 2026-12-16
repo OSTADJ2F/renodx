@@ -1,0 +1,135 @@
+#include "ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850.h"
+#include "ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37.h"
+#include "ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85.h"
+#include "ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7.h"
+#include "ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf.h"
+#include "ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320.h"
+#include "ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a.h"
+#include "ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5.h"
+
+typedef union ffx_fsr2_depth_clip_pass_PermutationKey {
+    struct {
+        uint32_t FFX_FSR2_OPTION_REPROJECT_USE_LANCZOS_TYPE : 1;
+        uint32_t FFX_FSR2_OPTION_HDR_COLOR_INPUT : 1;
+        uint32_t FFX_FSR2_OPTION_LOW_RESOLUTION_MOTION_VECTORS : 1;
+        uint32_t FFX_FSR2_OPTION_JITTERED_MOTION_VECTORS : 1;
+        uint32_t FFX_FSR2_OPTION_INVERTED_DEPTH : 1;
+        uint32_t FFX_FSR2_OPTION_APPLY_SHARPENING : 1;
+    };
+    uint32_t index;
+} ffx_fsr2_depth_clip_pass_PermutationKey;
+
+typedef struct ffx_fsr2_depth_clip_pass_PermutationInfo {
+    const uint32_t       blobSize;
+    const unsigned char* blobData;
+
+
+    const uint32_t  numCBVResources;
+    const char**    cbvResourceNames;
+    const uint32_t* cbvResourceBindings;
+    const uint32_t* cbvResourceCounts;
+    const uint32_t* cbvResourceSpaces;
+
+    const uint32_t  numSRVResources;
+    const char**    srvResourceNames;
+    const uint32_t* srvResourceBindings;
+    const uint32_t* srvResourceCounts;
+    const uint32_t* srvResourceSpaces;
+
+    const uint32_t  numUAVResources;
+    const char**    uavResourceNames;
+    const uint32_t* uavResourceBindings;
+    const uint32_t* uavResourceCounts;
+    const uint32_t* uavResourceSpaces;
+
+    const uint32_t  numSamplerResources;
+    const char**    samplerResourceNames;
+    const uint32_t* samplerResourceBindings;
+    const uint32_t* samplerResourceCounts;
+    const uint32_t* samplerResourceSpaces;
+
+    const uint32_t  numRTAccelerationStructureResources;
+    const char**    rtAccelerationStructureResourceNames;
+    const uint32_t* rtAccelerationStructureResourceBindings;
+    const uint32_t* rtAccelerationStructureResourceCounts;
+    const uint32_t* rtAccelerationStructureResourceSpaces;
+} ffx_fsr2_depth_clip_pass_PermutationInfo;
+
+static const uint32_t g_ffx_fsr2_depth_clip_pass_IndirectionTable[] = {
+    4,
+    4,
+    4,
+    4,
+    6,
+    6,
+    6,
+    6,
+    5,
+    5,
+    5,
+    5,
+    3,
+    3,
+    3,
+    3,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    7,
+    7,
+    7,
+    7,
+    2,
+    2,
+    2,
+    2,
+    4,
+    4,
+    4,
+    4,
+    6,
+    6,
+    6,
+    6,
+    5,
+    5,
+    5,
+    5,
+    3,
+    3,
+    3,
+    3,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    7,
+    7,
+    7,
+    7,
+    2,
+    2,
+    2,
+    2,
+};
+
+static const ffx_fsr2_depth_clip_pass_PermutationInfo g_ffx_fsr2_depth_clip_pass_PermutationInfo[] = {
+    { g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_size, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_data, 1, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_f0130d4caebb839df052b57c74d79850_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_size, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_data, 1, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_ef4526779f8d62edca3dd032f68a7b37_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_size, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_data, 1, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_19d6c1c648426e13b1fd68bad11b2a85_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_size, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_data, 1, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_ea6e98f4e2a07f8a2913f32b4822caa7_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_size, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_data, 1, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_f2340afb44b3d4a835e5f8d4b444c8cf_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_size, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_data, 1, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_f894ef8f987213cfcf902e8677827320_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_size, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_data, 1, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_fc9d671d40a9a8e80795a82332c50d0a_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+    { g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_size, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_data, 1, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_CBVResourceNames, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_CBVResourceBindings, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_CBVResourceCounts, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_CBVResourceSpaces, 9, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SRVResourceNames, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SRVResourceBindings, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SRVResourceCounts, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SRVResourceSpaces, 2, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_UAVResourceNames, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_UAVResourceBindings, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_UAVResourceCounts, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_UAVResourceSpaces, 1, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SamplerResourceNames, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SamplerResourceBindings, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SamplerResourceCounts, g_ffx_fsr2_depth_clip_pass_d82e645e81debee499b588d2ca08a5e5_SamplerResourceSpaces, 0, 0, 0, 0, 0, },
+};
+
