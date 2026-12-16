@@ -75,6 +75,15 @@ enum class OneShot : uint32_t {
   kMsaa,
   kMaterialPipeline,
   kVsRecordsFull,
+  kSkippedUsesPrev,
+  kFirstB0Write,
+  kCameraReset,
+  kMvTarget,
+  kMvRtv1,
+  kMvRtvCount,
+  kMvT2,
+  kMvVerifyFirst,
+  kMvVerifyLater,
   kCount,
 };
 

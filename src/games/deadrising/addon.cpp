@@ -32,6 +32,7 @@
 #include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
 #include "./mv_capture.hpp"
+#include "./mv_targets.hpp"
 #include "./shared.h"
 #include "./ui.hpp"
 
@@ -91,6 +92,7 @@ float shadow_resolution = 1.f;
 float dynamic_quality = 1.f;
 float lens_flares = 0.f;
 float mv_palette_lines = 0.f;
+float motion_vectors = 0.f;
 float texture_sharpness = 1.f;
 float msaa_resolve = 1.f;
 
@@ -652,6 +654,16 @@ settings_ui::Settings settings = {
         .on_change = []() { deadrising_mv::Arm(); },
     },
     new settings_ui::Setting{
+        .key = "MotionVectors",
+        .binding = &motion_vectors,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Motion Vectors",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Captures per-object previous-frame data and writes a motion vector target for later temporal features. Off costs nothing.",
+        .labels = {"Off", "On"},
+    },
+    new settings_ui::Setting{
         .key = "MvPaletteLines",
         .binding = &mv_palette_lines,
         .value_type = settings_ui::SettingValueType::INTEGER,
@@ -944,6 +956,7 @@ void OnDestroyDevice(reshade::api::device* device) {
     return true;
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
+  deadrising_mv::OnDestroyDevice(device);
 }
 
 bool fired_peak_detection = false;
@@ -954,6 +967,12 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
+  // Setting values load without a change callback, so the switch is applied here.
+  static float applied_motion_vectors = 0.f;
+  if (std::exchange(applied_motion_vectors, motion_vectors) != motion_vectors) {
+    deadrising_mv::SetEnabled(motion_vectors == 1.f);
+  }
+  deadrising_mv::NoteBackBuffer(swapchain);
   deadrising_mv::OnPresent();
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
@@ -1002,6 +1021,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
       reshade::register_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(deadrising_mv::OnBindRenderTargets);
+      reshade::register_event<reshade::addon_event::destroy_resource_view>(deadrising_mv::OnDestroyResourceView);
       reshade::register_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
@@ -1079,6 +1100,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
       reshade::unregister_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(deadrising_mv::OnBindRenderTargets);
+      reshade::unregister_event<reshade::addon_event::destroy_resource_view>(deadrising_mv::OnDestroyResourceView);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(deadrising_mv::OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);

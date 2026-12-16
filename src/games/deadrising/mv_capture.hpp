@@ -46,6 +46,12 @@ namespace internal {
 constexpr uint32_t VIEW_PROJ_BYTE_OFFSET = 0;
 constexpr uint32_t JOINT_WORLD_BYTE_OFFSET = 51 * 16;
 constexpr uint32_t MAP_FACTOR_BYTE_OFFSET = 271 * 16;
+// Unwritten previous-frame slots of the material b0 that the addon fills at unmap (declared by every material VS, read only by the game's velocity pass).
+constexpr uint32_t PREV_WORLD_BYTE_OFFSET = 32 * 16;
+constexpr uint32_t PREV_VIEW_PROJ_BYTE_OFFSET = 43 * 16;
+constexpr uint32_t TEST_PARAM_BYTE_OFFSET = 49 * 16;
+constexpr float CAMERA_RESET_DISTANCE = 200.f;
+constexpr float CAMERA_RESET_DEGREES = 30.f;
 constexpr uint32_t SVF_USED = 2;
 constexpr uint32_t MAX_VS_RECORDS = 64;
 constexpr uint32_t AB_BLOCK_PRESENTS = 30;
@@ -56,6 +62,7 @@ constexpr uint32_t MAX_CAMERA_CANDIDATES = 4;
 
 struct PipelineMaterial {
   bool view_proj_used;
+  bool uses_prev;  // the VS reads gXfPrevWorld, gXfPrevViewProj or gXfTestParam (the velocity pass): its b0 is left alone
 };
 
 constexpr uint64_t DRAW_BUFFER_SIZE = 6144;
@@ -71,7 +78,7 @@ constexpr float PALETTE_LINE_MIN_DELTA = 1.f;
 // A draw buffer mapped while a material VS is bound, waiting for its unmap.
 struct PendingMap {
   uint64_t handle;
-  const void* mapped;
+  void* mapped;
 };
 
 // Constants read at unmap, kept in a small ring: a buffer is bound and drawn right after its unmap.
@@ -82,6 +89,10 @@ struct BufferEntry {
   float map_factor[4];
   float camera[16];
   bool has_camera;  // camera was read at unmap (only every 8th eligible buffer is)
+  bool map_factor_set;
+  bool palette_set;
+  const NodeRecord* node;  // constant-palette match, nullptr otherwise
+  DrawMotion motion;  // classified at unmap, where the previous-frame constants are written
 };
 
 struct VsCacheEntry {
@@ -99,6 +110,12 @@ struct FrameStats {
   uint32_t palette_misses;
   uint32_t spawn_invalid;
   uint32_t unassociated_draws;
+  uint32_t prev_writes;
+  uint32_t skipped_uses_prev;
+  uint32_t rtv1_rebinds;
+  uint32_t rtv1_verified;  // sampled main-pass draws whose native slot 1 is the MV RTV
+  uint32_t main_pass_draws;
+  uint32_t t2_pushes;
   uint32_t palette_lines;
   float max_palette_delta;
 };
@@ -107,6 +124,7 @@ struct FrameStats {
 struct VsRecord {
   std::atomic<uint32_t> hash;
   bool view_proj_used;
+  bool uses_prev;
   uint32_t draws;
   uint32_t draws_with_ps;
   uint32_t palette_hits;
@@ -153,6 +171,9 @@ struct RenderState {
   bool camera_settled;  // enough votes: c0..c3 are no longer read or compared this frame
   bool has_current_camera;
   bool has_previous_camera;
+  bool camera_reset;  // the settled camera jumped from the previous frame's (CameraReset())
+  float camera_delta = -1.f;  // position distance to the previous camera, -1 until measured
+  float camera_angle = -1.f;  // forward direction change in degrees
   std::array<float, 16> current_camera;
   std::array<float, 16> previous_camera;
   uint64_t bound_t0;  // SRV last bound at VS t0
@@ -162,6 +183,18 @@ struct RenderState {
   BufferEntry* bound_b0;
   DrawMotion motion;
   bool motion_valid;
+  bool draw_has_ps;  // the current material draw has a pixel shader bound
+  // Render targets as last bound by the game or by mv_targets.hpp (zero until the first bind event after capture starts).
+  uint64_t bound_rtv0;
+  uint64_t bound_rtv1;
+  uint64_t bound_dsv;
+  uint32_t bound_rtv_count;
+  bool rebinding;
+  uint64_t scene_rtv;  // RTV0 whose scene-target check is cached
+  uint64_t scene_rtv_frame;
+  bool scene_rtv_is_scene;
+  uint64_t main_pass_frame;  // frame of the last main-pass draw (first-draw-per-frame work)
+  bool vs_t2_dirty;  // the game rebound VS t2 since mv_targets.hpp pushed it
   FrameStats stats;
   FrameTiming timing;
   uint64_t bound_vs_pipeline;
@@ -179,6 +212,8 @@ inline uint32_t vs_record_count = 0;
 inline renodx::utils::data::ParallelFlatHashMap<uint64_t, PipelineMaterial, std::shared_mutex> material_pipelines;
 inline std::atomic<uint32_t> pipeline_epoch = 1;
 inline std::atomic<uint32_t> render_thread_id = 0;
+// Thread of the latest draw while capture is active; OnPresent re-latches the render thread when it differs for two presents in a row.
+inline std::atomic<uint32_t> last_draw_thread = 0;
 inline uint32_t node_setups_seen = 0;
 inline std::atomic<uint32_t> material_draws_last_frame = 0;
 inline RenderState render;
@@ -221,7 +256,11 @@ inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
 
   cached = {.pipeline = pipeline_handle, .epoch = epoch, .record = -1};
   bool view_proj_used = false;
-  const bool is_material = material_pipelines.if_contains(pipeline_handle, [&view_proj_used](const auto& pair) { view_proj_used = pair.second.view_proj_used; });
+  bool uses_prev = false;
+  const bool is_material = material_pipelines.if_contains(pipeline_handle, [&](const auto& pair) {
+    view_proj_used = pair.second.view_proj_used;
+    uses_prev = pair.second.uses_prev;
+  });
   if (!is_material) return cached;
 
   const uint32_t vs_hash = renodx::utils::pipeline::GetPipelineShaderHash(reshade::api::pipeline{pipeline_handle}, reshade::api::pipeline_stage::vertex_shader);
@@ -231,13 +270,50 @@ inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
   if (cached.record < 0 && vs_record_count < MAX_VS_RECORDS) {
     VsRecord& added = vs_records[vs_record_count];
     added.view_proj_used = view_proj_used;
+    added.uses_prev = uses_prev;
     added.hash.store(vs_hash, std::memory_order_relaxed);
     cached.record = static_cast<int32_t>(vs_record_count++);
-    LogOnce(OneShot::kMaterialDraw, "first material VS resolved: vs={:#010x} uses_viewproj={}", vs_hash, view_proj_used);
+    LogOnce(OneShot::kMaterialDraw, "first material VS resolved: vs={:#010x} uses_viewproj={} uses_prev={}", vs_hash, view_proj_used, uses_prev);
   } else if (cached.record < 0) {
     LogOnce(OneShot::kVsRecordsFull, "material VS record table full ({} entries)", MAX_VS_RECORDS);
   }
   return cached;
+}
+
+// Measures the current leader against the previous frame's camera and sets camera_reset, camera_delta and camera_angle. The settle
+// cutoff only limits camera votes; this runs at frame swap and on demand (CameraReset()).
+inline void UpdateCameraReset() {
+  if (!render.has_current_camera || !render.has_previous_camera) return;
+    // The camera position solves the clip x, y and w rows = 0 (c0, c1, c3); row 3's xyz is the forward direction.
+    const auto pose = [](const std::array<float, 16>& matrix, std::array<float, 3>* position, std::array<float, 3>* forward) {
+      const auto cross = [](const float* a, const float* b) { return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
+      const float* row_x = &matrix[0];
+      const float* row_y = &matrix[4];
+      const float* row_w = &matrix[12];
+      const auto yw = cross(row_y, row_w);
+      const auto wx = cross(row_w, row_x);
+      const auto xy = cross(row_x, row_y);
+      const float determinant = row_x[0] * yw[0] + row_x[1] * yw[1] + row_x[2] * yw[2];
+      const float length = std::hypot(row_w[0], row_w[1], row_w[2]);
+      if (!(std::fabs(determinant) > 1e-12f) || !(length > 0.f)) return false;
+      for (uint32_t axis = 0; axis < 3; axis++) {
+        (*position)[axis] = -(row_x[3] * yw[axis] + row_y[3] * wx[axis] + row_w[3] * xy[axis]) / determinant;
+        (*forward)[axis] = row_w[axis] / length;
+      }
+      return true;
+    };
+  std::array<float, 3> current_position;
+  std::array<float, 3> current_forward;
+  std::array<float, 3> previous_position;
+  std::array<float, 3> previous_forward;
+  if (!pose(render.current_camera, &current_position, &current_forward) || !pose(render.previous_camera, &previous_position, &previous_forward)) return;
+  render.camera_delta = std::hypot(current_position[0] - previous_position[0], current_position[1] - previous_position[1], current_position[2] - previous_position[2]);
+  const float cosine = current_forward[0] * previous_forward[0] + current_forward[1] * previous_forward[1] + current_forward[2] * previous_forward[2];
+  render.camera_angle = std::acos(std::clamp(cosine, -1.f, 1.f)) * (180.f / 3.14159265f);
+  render.camera_reset = render.camera_delta > CAMERA_RESET_DISTANCE || render.camera_angle > CAMERA_RESET_DEGREES;
+  if (render.camera_reset) {
+    LogOnce(OneShot::kCameraReset, "camera reset: moved {:.5g} units, turned {:.4g} degrees", render.camera_delta, render.camera_angle);
+  }
 }
 
 // Runs on the render thread at its first event after a present (or after capture switched on). Swaps previous/current frame
@@ -259,6 +335,11 @@ inline void SyncFrame() {
     late_index_valid = false;
     late_index_builds = 0;
     late_indexed_total = 0;
+    pending_maps = {};
+    constant_ring = {};
+    pending_next = 0;
+    constant_ring_next = 0;
+    for (std::atomic<uint32_t>& epoch : node_epochs) epoch.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   render.seen_signal = signal;
@@ -276,6 +357,7 @@ inline void SyncFrame() {
   node_setups_last_frame.store(node_setups, std::memory_order_relaxed);
   material_draws_last_frame.store(render.stats.material_draws, std::memory_order_relaxed);
 
+  UpdateCameraReset();
   if (render.frame_diag) {
     const FrameStats& stats = render.stats;
     uint32_t runner_up_votes = 0;
@@ -310,7 +392,7 @@ inline void SyncFrame() {
     std::fprintf(capture_file,
                  "frame %llu: unmaps=%u "
                  "unmaps_vs_material=%u consumed=%u consumed_same_vs=%u maps_material_vs=%u pending_miss_at_unmap=%u node_probe_avg=%.2f node_multi_cell=%u palette_vs_c271x=%u node_fallbacks=%u fallback_hits=%u late_index_builds=%u index_records=%u node_index_build_us=%.1f node_setups=%u material_draws=%u no_ps=%u static=%u skinned=%u palette_hit=%u palette_miss=%u spawn_invalid=%u "
-                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u camera=%s\n%s",
+                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
                  static_cast<unsigned long long>(render.frame), timing.unmaps, timing.unmaps_vs_material, timing.consumed_draws, timing.consumed_same_vs, timing.maps_material_vs,
                  timing.pending_miss_at_unmap, (timing.node_lookups != 0 ? static_cast<double>(timing.node_probes) / timing.node_lookups : 0.0), timing.node_multi_cell, timing.palette_vs_c271x, timing.node_fallbacks, timing.fallback_hits, timing.late_index_builds, timing.index_records,
                  static_cast<double>(timing.index_build) / ticks_per_us,
@@ -318,14 +400,18 @@ inline void SyncFrame() {
                  stats.material_draws, stats.no_ps_draws, stats.static_draws, stats.skinned_draws,
                  stats.palette_hits, stats.palette_misses, stats.spawn_invalid, stats.unassociated_draws, stats.max_palette_delta,
                  static_cast<unsigned long long>(render.frame_t0), static_cast<unsigned long long>(render.previous_t0), static_cast<int>(ring_advanced),
-                 render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count, camera.c_str(),
-                 render.lines.c_str());
+                 render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count,
+                 stats.prev_writes, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
+                 camera.c_str(), render.lines.c_str());
     std::fflush(capture_file);
   }
 
   render.previous_camera = render.current_camera;
   render.has_previous_camera = render.has_current_camera;
   render.has_current_camera = false;
+  render.camera_reset = false;
+  render.camera_delta = -1.f;
+  render.camera_angle = -1.f;
   render.candidate_count = 0;
   render.leader = -1;
   render.frame_vs_mask = 0;
@@ -357,7 +443,9 @@ inline void SyncFrame() {
 
 inline void HandleDraw(reshade::api::command_list* cmd_list) {
   render.motion_valid = false;
-  if (!capture_active.load(std::memory_order_relaxed) || cmd_list == nullptr || !LatchRenderThread()) return;
+  if (!capture_active.load(std::memory_order_relaxed) || cmd_list == nullptr) return;
+  last_draw_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+  if (!LatchRenderThread()) return;
   SyncFrame();
   const CaptureMode mode = capture_mode.load(std::memory_order_relaxed);
   if (mode == CaptureMode::kTrackOnly) return;
@@ -378,40 +466,19 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
   }
   VsRecord& vs = vs_records[cached.record];
   const bool has_ps = renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::pixel_shader).handle != 0;
-  const bool map_factor_set = AnyNonZero(entry->map_factor, 4);
-  const bool palette_set = AnyNonZero(entry->joint0, 12) && !Close12(entry->joint0, IDENTITY_3X4.data());
-  NodeLookup lookup = {};
-  // No c271 gate: constant-palette VS also draw with c271.x != 0 (168/192/216 in mvthrow) and still match nodes.
-  const bool node_lookup_wanted = palette_set && mode != CaptureMode::kNoNodeLookup;
-  const NodeRecord* node = (node_lookup_wanted ? FindNode(entry->joint0, &lookup) : nullptr);
-  if (node_lookup_wanted && Diagnosing()) {
-    render.timing.node_lookups++;
-    render.timing.node_probes += lookup.probes;
-    render.timing.node_multi_cell += lookup.multi_cell;
-    render.timing.node_fallbacks += lookup.used_fallback;
-    render.timing.fallback_hits += lookup.fallback_hit;
-    render.timing.late_index_builds = late_index_builds;
-  }
-  if (palette_set && entry->map_factor[0] != 0.f && Diagnosing()) {
+  if (entry->palette_set && entry->map_factor[0] != 0.f && Diagnosing()) {
     constexpr std::array<uint32_t, 7> PALETTE_VS = {0x352689E4, 0x3C72D815, 0xD7D4A961, 0x18F42485, 0x0C423EBD, 0x7E2FAC94, 0xF69EEF57};
     const uint32_t hash = vs.hash.load(std::memory_order_relaxed);
     render.timing.palette_vs_c271x += std::find(PALETTE_VS.begin(), PALETTE_VS.end(), hash) != PALETTE_VS.end();
   }
 
-  DrawMotion& motion = render.motion;
-  motion = {};
-  if (node != nullptr) {
-    motion.cls = DrawClass::kConstantPalette;
-    std::memcpy(motion.prev_joint0, node->prev_world, sizeof(motion.prev_joint0));
-    motion.prev_valid = node->prev_valid;
-  } else if (map_factor_set) {
-    motion.cls = DrawClass::kTextureSkinned;
-    motion.prev_valid = render.previous_t0 != 0;
-  } else {
-    motion.cls = DrawClass::kStatic;
-    motion.prev_valid = true;
-  }
+  // Classified at unmap (OnUnmapBufferRegion), where the previous-frame constants are written.
+  render.motion = entry->motion;
+  const DrawMotion& motion = render.motion;
+  const NodeRecord* node = entry->node;
+  const bool palette_set = entry->palette_set;
   render.motion_valid = true;
+  render.draw_has_ps = has_ps;
   render.stats.material_draws++;
 
   render.frame_vs_mask |= (1ull << cached.record);
@@ -461,7 +528,7 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
       render.camera_settled = leader_votes >= CAMERA_LEADER_MIN_VOTES && leader_votes >= 4 * runner_up_votes;
     }
     // c271 set means the draw samples the matrix map; static draws can leave a stale t0 bound.
-    if (map_factor_set && render.bound_t0 != 0) {
+    if (entry->map_factor_set && render.bound_t0 != 0) {
       if (render.frame_t0 == 0) {
         render.frame_t0 = render.bound_t0;
         LogOnce(OneShot::kT0Captured, "first VS t0 SRV captured: {:#x} (vs={:#010x})", render.frame_t0, vs.hash.load(std::memory_order_relaxed));
@@ -515,8 +582,8 @@ inline void HandleDraw(reshade::api::command_list* cmd_list) {
 
 }  // namespace internal
 
-// Valid inside the draw event for material draws, nullptr otherwise. Capture's own draw handler (OnDraw / OnDrawIndexed) must
-// run first within the same event; consumers call it from the same handler chain after calling those.
+// Valid inside the draw event for material draws, nullptr otherwise. The draw handlers in mv_targets.hpp run capture's HandleDraw
+// first; consumers call this from the same handler chain after them.
 inline const DrawMotion* MotionForDraw(reshade::api::command_list*) {
   return (internal::render.motion_valid && internal::OnRenderThread() ? &internal::render.motion : nullptr);
 }
@@ -537,6 +604,12 @@ inline const float* CurViewProj() {
   return (ready ? internal::render.current_camera.data() : nullptr);
 }
 
+// True when the frame's settled camera jumped from the previous frame's (more than 200 units or 30 degrees), measured on demand from the current leader.
+inline bool CameraReset() {
+  internal::UpdateCameraReset();
+  return internal::render.camera_reset;
+}
+
 inline bool IsMaterialVs(uint32_t hash) {
   const auto records = std::span(internal::vs_records.data(), std::min(internal::vs_record_count, internal::MAX_VS_RECORDS));
   return std::any_of(records.begin(), records.end(), [hash](const internal::VsRecord& record) { return record.hash.load(std::memory_order_relaxed) == hash; });
@@ -552,16 +625,6 @@ inline void NotifyMultisampledScene(uint32_t samples) {
   internal::msaa_disabled.store(true);
   internal::UpdateCaptureActive();
   internal::LogOnce(internal::OneShot::kMsaa, "MSAA scene target ({} samples) detected: motion vector capture disabled until restart", samples);
-}
-
-inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
-  internal::HandleDraw(cmd_list);
-  return false;
-}
-
-inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
-  internal::HandleDraw(cmd_list);
-  return false;
 }
 
 // Only draw buffers mapped while a material VS is bound are recorded; the VS is bound before the engine maps the buffer for its draw.
@@ -605,15 +668,62 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
   internal::BufferEntry& entry = internal::constant_ring[internal::constant_ring_next++ % internal::CONSTANT_RING_SIZE];
   entry.handle = resource.handle;
   entry.unmap_vs_pipeline = internal::render.bound_vs_pipeline;
-  const auto* bytes = static_cast<const uint8_t*>(pending->mapped);
+  auto* bytes = static_cast<uint8_t*>(pending->mapped);
   std::memcpy(entry.joint0, bytes + internal::JOINT0_OFFSET, sizeof(entry.joint0));
   std::memcpy(entry.map_factor, bytes + internal::MAP_FACTOR_OFFSET, sizeof(entry.map_factor));
+  const internal::VsRecord& vs = internal::vs_records[internal::render.bound_vs_record];
   // Every 8th buffer whose VS reads gXfViewProj is sampled for the camera vote.
   entry.has_camera = false;
-  if (!internal::render.camera_settled && mode != internal::CaptureMode::kNoCameraVote && internal::vs_records[internal::render.bound_vs_record].view_proj_used &&
-      (internal::render.camera_unmaps++ & 7) == 0) {
+  if (!internal::render.camera_settled && mode != internal::CaptureMode::kNoCameraVote && vs.view_proj_used && (internal::render.camera_unmaps++ & 7) == 0) {
     std::memcpy(entry.camera, bytes + internal::CAMERA_OFFSET, sizeof(entry.camera));
     entry.has_camera = true;
+  }
+
+  entry.map_factor_set = internal::AnyNonZero(entry.map_factor, 4);
+  entry.palette_set = internal::AnyNonZero(entry.joint0, 12) && !internal::Close12(entry.joint0, internal::IDENTITY_3X4.data());
+  internal::NodeLookup lookup = {};
+  // No c271 gate: constant-palette VS also draw with c271.x != 0 (168/192/216 in mvthrow) and still match nodes.
+  const bool node_lookup_wanted = entry.palette_set && mode != internal::CaptureMode::kNoNodeLookup;
+  entry.node = (node_lookup_wanted ? internal::FindNode(entry.joint0, &lookup) : nullptr);
+  if (node_lookup_wanted && diagnosing) {
+    internal::FrameTiming& timing = internal::render.timing;
+    timing.node_lookups++;
+    timing.node_probes += lookup.probes;
+    timing.node_multi_cell += lookup.multi_cell;
+    timing.node_fallbacks += lookup.used_fallback;
+    timing.fallback_hits += lookup.fallback_hit;
+    timing.late_index_builds = internal::late_index_builds;
+  }
+  entry.motion = {};
+  if (entry.node != nullptr) {
+    entry.motion.cls = DrawClass::kConstantPalette;
+    std::memcpy(entry.motion.prev_joint0, entry.node->prev_world, sizeof(entry.motion.prev_joint0));
+    entry.motion.prev_valid = entry.node->prev_valid;
+  } else if (entry.map_factor_set) {
+    entry.motion.cls = DrawClass::kTextureSkinned;
+    entry.motion.prev_valid = internal::render.previous_t0 != 0;
+  } else {
+    entry.motion.cls = DrawClass::kStatic;
+    entry.motion.prev_valid = true;
+  }
+
+  if (vs.uses_prev) {
+    internal::render.stats.skipped_uses_prev++;
+    internal::LogOnce(internal::OneShot::kSkippedUsesPrev, "VS {:#010x} reads the previous-frame constants (velocity pass): its b0 is not written", vs.hash.load(std::memory_order_relaxed));
+  } else {
+    // gXfPrevWorld (c32..c34), gXfPrevViewProj (c43..c46) and gXfTestParam (c49), unwritten in the main pass. The shader sees the class as 0 static, 1 skinned, 2 constant palette.
+    const bool has_prev_pose = entry.motion.cls == DrawClass::kConstantPalette && entry.motion.prev_valid;
+    const float* prev_pose = (has_prev_pose ? entry.motion.prev_joint0 : entry.joint0);
+    std::memcpy(bytes + internal::PREV_WORLD_BYTE_OFFSET, prev_pose, 12 * sizeof(float));
+    const bool has_prev_camera = internal::render.has_previous_camera;
+    if (has_prev_camera) {
+      std::memcpy(bytes + internal::PREV_VIEW_PROJ_BYTE_OFFSET, internal::render.previous_camera.data(), 16 * sizeof(float));
+    }
+    const std::array<float, 4> test_param = {static_cast<float>(static_cast<int>(entry.motion.cls) - 1), (entry.motion.prev_valid ? 1.f : 0.f), (has_prev_camera ? 1.f : 0.f), 0.f};
+    std::memcpy(bytes + internal::TEST_PARAM_BYTE_OFFSET, test_param.data(), sizeof(test_param));
+    internal::render.stats.prev_writes++;
+    internal::LogOnce(internal::OneShot::kFirstB0Write, "first b0 previous-frame write: vs={:#010x} class={} prev_valid={} prev_camera={}", vs.hash.load(std::memory_order_relaxed),
+                      test_param[0], entry.motion.prev_valid, has_prev_camera);
   }
   *pending = {};
 }
@@ -632,8 +742,13 @@ inline void OnPushDescriptors(reshade::api::command_list*, reshade::api::shader_
                               const reshade::api::descriptor_table_update& update) {
   if (!internal::capture_active.load(std::memory_order_relaxed)) return;
   if ((stages & reshade::api::shader_stage::vertex) == reshade::api::shader_stage{}) return;
-  if (update.binding != 0 || update.count == 0 || update.descriptors == nullptr || !internal::LatchRenderThread()) return;
+  if (update.count == 0 || update.descriptors == nullptr || !internal::LatchRenderThread()) return;
   internal::SyncFrame();
+  // A bind covering VS t2 replaces the previous matrix map mv_targets.hpp pushed there.
+  if (update.type == reshade::api::descriptor_type::shader_resource_view && update.binding <= 2 && 2 < update.binding + update.count) {
+    internal::render.vs_t2_dirty = true;
+  }
+  if (update.binding != 0) return;
   if (internal::capture_mode.load(std::memory_order_relaxed) == internal::CaptureMode::kTrackOnly) return;
 
   switch (update.type) {
@@ -733,6 +848,7 @@ inline void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout,
       bool has_joint_world = false;
       bool has_map_factor = false;
       bool view_proj_used = false;
+      bool uses_prev = false;
       for (uint32_t v = 0; v < variable_count; v++) {
         uint32_t variable_name = 0;
         uint32_t start = 0;
@@ -747,15 +863,25 @@ inline void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout,
           has_joint_world = true;
         } else if (name == "gXfMatrixMapFactor" && start == internal::MAP_FACTOR_BYTE_OFFSET) {
           has_map_factor = true;
+        } else if ((name == "gXfPrevWorld" && start == internal::PREV_WORLD_BYTE_OFFSET) || (name == "gXfPrevViewProj" && start == internal::PREV_VIEW_PROJ_BYTE_OFFSET) ||
+                   (name == "gXfTestParam" && start == internal::TEST_PARAM_BYTE_OFFSET)) {
+          uses_prev |= (flags & internal::SVF_USED) != 0;
         }
       }
       if (has_view_proj && has_joint_world && has_map_factor) {
-        internal::material_pipelines.insert_or_assign(pipeline.handle, internal::PipelineMaterial{.view_proj_used = view_proj_used});
+        internal::material_pipelines.insert_or_assign(pipeline.handle, internal::PipelineMaterial{.view_proj_used = view_proj_used, .uses_prev = uses_prev});
         internal::LogOnce(internal::OneShot::kMaterialPipeline, "first material VS pipeline {:#x}: gXfViewProj used={}", pipeline.handle, view_proj_used);
       }
       return;
     }
     return;
+  }
+}
+
+// A destroyed matrix map SRV must not be pushed again.
+inline void OnDestroyResourceView(reshade::api::device*, reshade::api::resource_view view) {
+  for (uint64_t* tracked : {&internal::render.bound_t0, &internal::render.frame_t0, &internal::render.previous_t0}) {
+    if (*tracked == view.handle) *tracked = 0;
   }
 }
 
@@ -813,6 +939,22 @@ inline void WriteAbBucket(const char* label, const AbBucket& bucket) {
 inline void OnPresent() {
   using namespace internal;
   InstallHooks();
+  if (capture_active.load(std::memory_order_relaxed)) {
+    // The first draw/bind event can come from a boot or loading thread; follow the thread that draws now.
+    static uint32_t mismatched_presents = 0;
+    static uint32_t relatch_lines = 0;
+    const uint32_t drawing = last_draw_thread.load(std::memory_order_relaxed);
+    const uint32_t latched = render_thread_id.load(std::memory_order_relaxed);
+    mismatched_presents = (drawing != 0 && latched != 0 && drawing != latched ? mismatched_presents + 1 : 0);
+    if (mismatched_presents >= 2) {
+      mismatched_presents = 0;
+      render_thread_id.store(drawing, std::memory_order_relaxed);
+      activation_count.fetch_add(1, std::memory_order_relaxed);
+      if (relatch_lines++ < 8) {
+        reshade::log::message(reshade::log::level::info, std::format("deadrising: mv render thread re-latched {} -> {} (draws come from another thread); frame state reset", latched, drawing).c_str());
+      }
+    }
+  }
   LARGE_INTEGER qpc;
   QueryPerformanceCounter(&qpc);
   if (tsc_start == 0) {

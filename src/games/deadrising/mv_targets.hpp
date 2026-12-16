@@ -1,0 +1,190 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <include/reshade.hpp>
+
+#include <d3d11.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <format>
+
+#include "./mv_capture.hpp"
+
+// Motion vector render target and its binding. The main-pass draws (material VS, PS bound, scene RGBA16F target at back buffer
+// size) get an RG16F target at RTV slot 1, cleared to the "not written" sentinel at the first main-pass draw of each frame, and the
+// previous matrix map at VS t2. The previous-frame constants of each draw are written into its b0 at unmap (mv_capture.hpp).
+namespace deadrising_mv {
+
+namespace internal {
+
+constexpr float MV_NOT_WRITTEN = 65504.f;
+constexpr uint32_t PREV_MATRIX_MAP_SLOT = 2;
+constexpr auto MV_FORMAT = reshade::api::format::r16g16_float;
+
+struct MvTarget {
+  reshade::api::device* device;
+  reshade::api::resource resource;
+  reshade::api::resource_view rtv;
+  uint32_t width;
+  uint32_t height;
+  bool failed;  // creation failed at this size; retried when the size changes
+};
+
+inline MvTarget mv_target;
+inline std::atomic<uint32_t> back_buffer_width = 0;
+inline std::atomic<uint32_t> back_buffer_height = 0;
+
+}  // namespace internal
+
+// Call once per present with the swapchain: the motion vector target follows the back buffer size.
+inline void NoteBackBuffer(reshade::api::swapchain* swapchain) {
+  if (!internal::capture_active.load(std::memory_order_relaxed)) return;
+  reshade::api::device* device = swapchain->get_device();
+  const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
+  internal::back_buffer_width.store(desc.texture.width, std::memory_order_relaxed);
+  internal::back_buffer_height.store(desc.texture.height, std::memory_order_relaxed);
+}
+
+// Tracks the bound render targets so the main pass can add the motion vector target without losing the game's.
+inline void OnBindRenderTargets(reshade::api::command_list*, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv) {
+  if (!internal::capture_active.load(std::memory_order_relaxed) || !internal::LatchRenderThread()) return;
+  internal::SyncFrame();
+  if (internal::render.rebinding) return;
+  internal::render.bound_rtv0 = (count > 0 ? rtvs[0].handle : 0);
+  internal::render.bound_rtv1 = (count > 1 ? rtvs[1].handle : 0);
+  internal::render.bound_rtv_count = count;
+  internal::render.bound_dsv = dsv.handle;
+}
+
+// Valid inside the draw event after capture's own draw handler ran: a material draw with a PS whose RTV0 is a single-sample
+// RGBA16F target at back buffer size.
+inline bool IsMainPassDraw(reshade::api::command_list* cmd_list) {
+  using namespace internal;
+  if (!render.motion_valid || !render.draw_has_ps || render.bound_rtv0 == 0) return false;
+  if (render.scene_rtv != render.bound_rtv0 || render.scene_rtv_frame != render.frame) {
+    reshade::api::device* device = cmd_list->get_device();
+    const reshade::api::resource_desc desc = device->get_resource_desc(device->get_resource_from_view(reshade::api::resource_view{render.bound_rtv0}));
+    const uint32_t width = back_buffer_width.load(std::memory_order_relaxed);
+    const uint32_t height = back_buffer_height.load(std::memory_order_relaxed);
+    const bool scene_format = desc.texture.format == reshade::api::format::r16g16b16a16_float || desc.texture.format == reshade::api::format::r16g16b16a16_typeless;
+    render.scene_rtv = render.bound_rtv0;
+    render.scene_rtv_frame = render.frame;
+    render.scene_rtv_is_scene = desc.type == reshade::api::resource_type::texture_2d && scene_format && desc.texture.samples == 1 && width != 0 && desc.texture.width == width &&
+                                desc.texture.height == height;
+  }
+  return render.scene_rtv_is_scene;
+}
+
+inline void OnDestroyDevice(reshade::api::device* device) {
+  if (internal::mv_target.device != device) return;
+  if (internal::mv_target.rtv.handle != 0) device->destroy_resource_view(internal::mv_target.rtv);
+  if (internal::mv_target.resource.handle != 0) device->destroy_resource(internal::mv_target.resource);
+  internal::mv_target = {};
+}
+
+namespace internal {
+
+inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
+  if (!IsMainPassDraw(cmd_list)) return;
+  reshade::api::device* device = cmd_list->get_device();
+  const uint32_t width = back_buffer_width.load(std::memory_order_relaxed);
+  const uint32_t height = back_buffer_height.load(std::memory_order_relaxed);
+
+  if (mv_target.device != device || mv_target.width != width || mv_target.height != height) {
+    if (mv_target.device != nullptr) {
+      if (mv_target.rtv.handle != 0) mv_target.device->destroy_resource_view(mv_target.rtv);
+      if (mv_target.resource.handle != 0) mv_target.device->destroy_resource(mv_target.resource);
+    }
+    mv_target = {.device = device, .width = width, .height = height};
+    const bool created = device->create_resource(reshade::api::resource_desc(width, height, 1, 1, MV_FORMAT, 1, reshade::api::memory_heap::gpu_only,
+                                                                             reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource),
+                                                 nullptr, reshade::api::resource_usage::render_target, &mv_target.resource)
+                         && device->create_resource_view(mv_target.resource, reshade::api::resource_usage::render_target, reshade::api::resource_view_desc(MV_FORMAT),
+                                                         &mv_target.rtv);
+    if (created) {
+      LogOnce(OneShot::kMvTarget, "motion vector target created: format r16g16_float, {}x{} (recreated on size change)", width, height);
+    } else {
+      mv_target.failed = true;
+      reshade::log::message(reshade::log::level::warning, std::format("deadrising: mv motion vector target creation failed at {}x{}", width, height).c_str());
+    }
+  }
+  if (mv_target.failed) return;
+
+  const bool first_in_frame = render.main_pass_frame != render.frame;
+  render.main_pass_frame = render.frame;
+  if (first_in_frame) {
+    const std::array<float, 4> not_written = {MV_NOT_WRITTEN, MV_NOT_WRITTEN, 0.f, 0.f};
+    cmd_list->clear_render_target_view(mv_target.rtv, not_written.data());
+  }
+
+  if (render.bound_rtv1 != mv_target.rtv.handle) {
+    LogOnce(OneShot::kMvRtvCount, "main pass first seen with {} render target(s) bound; RTV1 replaced by the motion vector target", render.bound_rtv_count);
+    const std::array<reshade::api::resource_view, 2> targets = {reshade::api::resource_view{render.bound_rtv0}, mv_target.rtv};
+    render.rebinding = true;
+    cmd_list->bind_render_targets_and_depth_stencil(2, targets.data(), reshade::api::resource_view{render.bound_dsv});
+    render.rebinding = false;
+    render.bound_rtv1 = mv_target.rtv.handle;
+    render.bound_rtv_count = 2;
+    render.stats.rtv1_rebinds++;
+    LogOnce(OneShot::kMvRtv1, "motion vector target bound at RTV1 ({:#x})", mv_target.rtv.handle);
+  }
+
+  // Ground truth from the native context: the first and 100th main-pass draw of the frame (game binds go through ReShade's tracking, ours may not).
+  const uint32_t draw_index = render.stats.main_pass_draws++;
+  if ((draw_index == 0 || draw_index == 99) && device->get_api() == reshade::api::device_api::d3d11) {
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> bound = {};
+    ID3D11DepthStencilView* bound_dsv = nullptr;
+    context->OMGetRenderTargets(static_cast<UINT>(bound.size()), bound.data(), &bound_dsv);
+    uint32_t bound_count = 0;
+    for (ID3D11RenderTargetView* view : bound) {
+      if (view != nullptr) {
+        bound_count++;
+        view->Release();
+      }
+    }
+    if (bound_dsv != nullptr) bound_dsv->Release();
+    const bool slot1_is_mv = reinterpret_cast<uint64_t>(bound[1]) == mv_target.rtv.handle;
+    render.stats.rtv1_verified += slot1_is_mv;
+    const OneShot which = (draw_index == 0 ? OneShot::kMvVerifyFirst : OneShot::kMvVerifyLater);
+    LogOnce(which, "native OMGetRenderTargets at main-pass draw {}: {} RTV(s) bound, slot 1 is the motion vector target: {}", draw_index, bound_count, slot1_is_mv);
+  }
+
+  if (first_in_frame || render.vs_t2_dirty) {
+    const reshade::api::resource_view prev_matrix_map = PrevMatrixMapView();
+    if (prev_matrix_map.handle != 0) {
+      cmd_list->push_descriptors(reshade::api::shader_stage::vertex, reshade::api::pipeline_layout{0u}, 0u,
+                                 reshade::api::descriptor_table_update{
+                                     .binding = PREV_MATRIX_MAP_SLOT,
+                                     .count = 1u,
+                                     .type = reshade::api::descriptor_type::shader_resource_view,
+                                     .descriptors = &prev_matrix_map,
+                                 });
+      render.stats.t2_pushes++;
+      LogOnce(OneShot::kMvT2, "previous matrix map pushed at VS t{} ({:#x})", PREV_MATRIX_MAP_SLOT, prev_matrix_map.handle);
+    }
+    render.vs_t2_dirty = false;
+  }
+}
+
+}  // namespace internal
+
+inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  internal::HandleDraw(cmd_list);
+  internal::HandleMainPassDraw(cmd_list);
+  return false;
+}
+
+inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+  internal::HandleDraw(cmd_list);
+  internal::HandleMainPassDraw(cmd_list);
+  return false;
+}
+
+}  // namespace deadrising_mv
