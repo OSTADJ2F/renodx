@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "./mv_capture.hpp"
+#include "./upscale_patch.hpp"
 
 // Motion vector render target and its binding. The main-pass draws (material VS, PS bound, scene RGBA16F target at back buffer
 // size) get an RG16F target at RTV slot 1, cleared to the "not written" sentinel at the first main-pass draw of each frame, and the
@@ -304,6 +305,10 @@ namespace internal {
 
 inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
   if (!IsMainPassDraw(cmd_list)) return;
+  if (deadrising_upscale::internal::phase.load(std::memory_order_relaxed) == deadrising_upscale::internal::Phase::kScene) {
+    render.main_rtv0 = render.bound_rtv0;
+    render.main_rtv0_frame = render.frame;
+  }
   reshade::api::device* device = cmd_list->get_device();
   if (device->get_api() == reshade::api::device_api::d3d11) {
     GpuTimestamp(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), GpuStamp::kMainBegin);
@@ -341,6 +346,9 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
 
   const bool first_in_frame = render.main_pass_frame != render.frame;
   render.main_pass_frame = render.frame;
+  if (first_in_frame) {
+    deadrising_upscale::OnMainPassDraw(cmd_list);
+  }
   if (first_in_frame && device->get_api() == reshade::api::device_api::d3d11) {
     // Runtime check evidence: the MV RT still holds the previous frame here (the clear below has not run).
     auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
@@ -450,6 +458,7 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
 }  // namespace internal
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  deadrising_upscale::OnDraw(cmd_list);
   GpuFrameBoundaryOnDraw(cmd_list);
   internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);
@@ -458,6 +467,7 @@ inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uin
 }
 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+  deadrising_upscale::OnDraw(cmd_list);
   GpuFrameBoundaryOnDraw(cmd_list);
   internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);

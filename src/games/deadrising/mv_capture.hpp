@@ -245,6 +245,8 @@ struct RenderState {
   uint64_t scene_rtv_frame;
   bool scene_rtv_is_scene;
   uint64_t main_pass_frame;  // frame of the last main-pass draw (first-draw-per-frame work)
+  uint64_t main_rtv0;  // RTV0 of the last scene-phase main-pass draw (the scene color the upscale reads)
+  uint64_t main_rtv0_frame;
   bool vs_t2_dirty;  // the game rebound VS t2 since mv_targets.hpp pushed it
   FrameStats stats;
   FrameTiming timing;

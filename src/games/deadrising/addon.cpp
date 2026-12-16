@@ -31,6 +31,8 @@
 #include "../../utils/swapchain.hpp"
 #include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
+#include "./upscale_patch.hpp"
+#include "./upscale_post.hpp"
 #include "./mv_capture.hpp"
 #include "./mv_fill.hpp"
 #include "./mv_pairs.hpp"
@@ -67,12 +69,18 @@ bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+bool OnHudDraw(reshade::api::command_list* cmd_list) {
+  deadrising_upscale::OnHudDraw(cmd_list);
+  return true;
+}
+
 // Post chain draws that carry the motion vector work (it must not depend on the bloom path, which differs indoors and outdoors).
 void OnDepthResolveDrawn(reshade::api::command_list* cmd_list) {
   const bool d3d11 = cmd_list->get_device()->get_api() == reshade::api::device_api::d3d11;
   auto* context = (d3d11 ? reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()) : nullptr);
   deadrising_mv::GpuTimestamp(context, deadrising_mv::internal::GpuStamp::kDepthResolved);
   deadrising_mv::RunFill(cmd_list);
+  deadrising_upscale::RunUpscale(cmd_list);
   deadrising_mv::GpuTimestamp(context, deadrising_mv::internal::GpuStamp::kFillEnd);
   deadrising_mv::OnPairFillPoint(cmd_list);
 }
@@ -115,6 +123,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
     {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
     {0x074A7CBC, {.crc32 = 0x074A7CBC, .on_drawn = &OnDepthResolveDrawn}},  // scene depth resolve (r32_float): fills the final motion vectors
+    {0xB386E93D, {.crc32 = 0xB386E93D, .on_draw = &OnHudDraw}},  // HUD pixel shader: viewport evidence for the render-size test
     {0xEF8F5A21, {.crc32 = 0xEF8F5A21, .on_drawn = &OnFinalCopyDrawn}},  // scene/final copy: the final one draws the motion vector debug view
     // CustomSwapchainShader(0x00000000),
     // BypassShaderEntry(0x00000000),
@@ -689,6 +698,13 @@ settings_ui::Settings settings = {
     },
     new settings_ui::Setting{
         .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Apply render scale",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Test only. Re-reads UpscaleTestScale from ReShade.ini and makes the engine rebuild its scene targets at that size. Needs UpscaleTestScale set at launch.",
+        .on_change = []() { deadrising_upscale::ApplyRenderScale(UI_CONFIG_SECTION); },
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
         .label = "Capture MV pairs",
         .section = ADVANCED_SECTION,
         .tooltip = "Needs Motion Vectors On. Starts 1.5 s after the click (close the overlay and act): captures 4 frame pairs 0.75 s apart to re\\velocity\\runtime\\pair<k>_*.bin and pair<k>.json for validate_mv.py.",
@@ -951,6 +967,7 @@ bool OnCreateResource(reshade::api::device* device,
                       reshade::api::resource_desc& desc,
                       reshade::api::subresource_data* initial_data,
                       reshade::api::resource_usage initial_state) {
+  deadrising_upscale::OnCreateResource(desc);
   const bool is_scene_format = desc.texture.format == reshade::api::format::r16g16b16a16_float || desc.texture.format == reshade::api::format::r16g16b16a16_typeless;
   if (desc.type == reshade::api::resource_type::texture_2d && is_scene_format && desc.texture.samples > 1u
       && (desc.usage & reshade::api::resource_usage::render_target) != 0) {
@@ -1010,6 +1027,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
   deadrising_mv::OnFillDestroyDevice(device);
+  deadrising_upscale::OnUpscaleDestroyDevice(device);
   deadrising_mv::OnPairsDestroyDevice(device);
   deadrising_mv::OnDestroyDevice(device);
 }
@@ -1029,6 +1047,7 @@ void OnPresent(reshade::api::command_queue* queue,
   }
   deadrising_mv::NoteBackBuffer(swapchain);
   deadrising_mv::OnPresent();
+  deadrising_upscale::OnPresent();
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
                                dynamic_quality == 1.f, lens_flares == 1.f);
@@ -1076,6 +1095,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
       reshade::register_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::register_event<reshade::addon_event::bind_pipeline>(deadrising_upscale::OnBindPipeline);
+      reshade::register_event<reshade::addon_event::bind_viewports>(deadrising_upscale::OnBindViewports);
+      reshade::register_event<reshade::addon_event::push_descriptors>(deadrising_upscale::OnPushDescriptors);
+      reshade::register_event<reshade::addon_event::map_buffer_region>(deadrising_upscale::OnMapBufferRegion);
+      reshade::register_event<reshade::addon_event::unmap_buffer_region>(deadrising_upscale::OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(deadrising_mv::OnBindRenderTargets);
       reshade::register_event<reshade::addon_event::destroy_resource_view>(deadrising_mv::OnDestroyResourceView);
       reshade::register_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
@@ -1155,6 +1179,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(deadrising_mv::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::push_descriptors>(deadrising_mv::OnPushDescriptors);
       reshade::unregister_event<reshade::addon_event::bind_pipeline>(deadrising_mv::OnBindPipeline);
+      reshade::unregister_event<reshade::addon_event::bind_pipeline>(deadrising_upscale::OnBindPipeline);
+      reshade::unregister_event<reshade::addon_event::bind_viewports>(deadrising_upscale::OnBindViewports);
+      reshade::unregister_event<reshade::addon_event::push_descriptors>(deadrising_upscale::OnPushDescriptors);
+      reshade::unregister_event<reshade::addon_event::map_buffer_region>(deadrising_upscale::OnMapBufferRegion);
+      reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(deadrising_upscale::OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(deadrising_mv::OnBindRenderTargets);
       reshade::unregister_event<reshade::addon_event::destroy_resource_view>(deadrising_mv::OnDestroyResourceView);
       reshade::unregister_event<reshade::addon_event::init_pipeline>(deadrising_mv::OnInitPipeline);
@@ -1180,6 +1209,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     if (mv_shaders_at_load == 0) {
       reshade::log::message(reshade::log::level::info,
                             "deadrising: mv MvShadersAtLoad=0: the motion vector VS replacements are not registered; the PS still declare TEXCOORD14/15 inputs, which stay unmatched");
+    }
+    // Ini-only render-size test: UpscaleTestScale=0.75 under [renodx-deadrising-ui] renders the 3D scene at 75% of the screen size (no upscaler yet).
+    const float upscale_test_ratio = deadrising_upscale::RatioFromConfig(UI_CONFIG_SECTION);
+    if (upscale_test_ratio > 0.f) {
+      deadrising_upscale::InstallSizePatches(upscale_test_ratio);
     }
     const std::span<const StaticShader> mv_vs_tables = (mv_shaders_at_load != 0 ? std::span<const StaticShader>(MV_VS_ALIASES) : std::span<const StaticShader>());
     for (const auto& table : {mv_vs_tables, std::span<const StaticShader>(GENERATED_SHADERS)}) {
