@@ -43,6 +43,34 @@ struct MvTarget {
 
 inline MvTarget mv_target;
 constexpr const char* MV_DUMP_PATH = R"(C:\Stuff\RenoDX\deadrising\re\velocity\runtime\mv_dump.bin)";
+constexpr const char* FINAL_MV_DUMP_PATH = R"(C:\Stuff\RenoDX\deadrising\re\velocity\runtime\mv_final_dump.bin)";
+constexpr uint32_t DEPTH_CACHE_SIZE = 64;
+
+// Scene depth: an r32_float back-buffer-size texture (the engine's PS_ResolveDepth target). The latest single-sample r32_float RTV0
+// of that size is the candidate; the DOF downsample's t1 confirms or replaces it.
+struct DepthSource {
+  uint64_t resource;
+  reshade::api::format format;
+  uint32_t width;
+  uint32_t height;
+  bool writer_pending;  // the next draw is the first one after the candidate was bound as RTV0
+  bool verified;
+};
+inline DepthSource depth_source;
+
+struct DepthCacheEntry {
+  uint64_t rtv;
+  uint64_t frame;
+  uint64_t resource;
+  bool candidate;
+};
+inline std::array<DepthCacheEntry, DEPTH_CACHE_SIZE> depth_cache;
+
+// RG16F copy of the MV RT with the sentinel replaced by depth-reprojected camera vectors (mv_fill.hpp owns it; the handle is read by the evidence copy).
+inline uint64_t final_mv_resource = 0;
+inline uint64_t final_mv_frame = 0;  // frame the final MV texture was last filled on (stale-copy check in the evidence log)
+inline uint64_t evidence_final_frame = 0;
+inline ID3D11Texture2D* evidence_staging_final = nullptr;
 constexpr float SENTINEL_THRESHOLD = 65000.f;
 constexpr uint32_t DXGI_FORMAT_R16G16_FLOAT_VALUE = 34;
 // Staging copy of the MV RT for the runtime check: copied at the first main-pass draw after the evidence request, mapped a frame later.
@@ -62,11 +90,67 @@ inline void NoteBackBuffer(reshade::api::swapchain* swapchain) {
   internal::back_buffer_height.store(desc.texture.height, std::memory_order_relaxed);
 }
 
+namespace internal {
+
+// RTV0 of a game bind: remembered as the scene depth when it is a single-sample r32_float 2D target at back buffer size. The desc lookup
+// is cached per RTV and frame (binds are far more frequent than distinct targets).
+inline void NoteDepthCandidate(reshade::api::device* device, reshade::api::resource_view rtv) {
+  DepthCacheEntry& entry = depth_cache[(rtv.handle >> 4) % DEPTH_CACHE_SIZE];
+  if (entry.rtv != rtv.handle || entry.frame != render.frame) {
+    const reshade::api::resource resource = device->get_resource_from_view(rtv);
+    const reshade::api::resource_desc desc = device->get_resource_desc(resource);
+    const uint32_t width = back_buffer_width.load(std::memory_order_relaxed);
+    const uint32_t height = back_buffer_height.load(std::memory_order_relaxed);
+    const bool depth_format = desc.texture.format == reshade::api::format::r32_float || desc.texture.format == reshade::api::format::r32_typeless;
+    entry = {.rtv = rtv.handle,
+             .frame = render.frame,
+             .resource = resource.handle,
+             .candidate = desc.type == reshade::api::resource_type::texture_2d && depth_format && desc.texture.samples == 1 && width != 0 && desc.texture.width == width &&
+                          desc.texture.height == height};
+    if (entry.candidate) {
+      depth_source.format = reshade::api::format::r32_float;
+      depth_source.width = desc.texture.width;
+      depth_source.height = desc.texture.height;
+    }
+  }
+  if (!entry.candidate) return;
+  depth_source.writer_pending = true;
+  if (!depth_source.verified) depth_source.resource = entry.resource;
+}
+
+// Draw-time half of the depth source tracking: names the writer PS of the candidate.
+inline void NoteDepthDraw(reshade::api::command_list* cmd_list) {
+  if (!capture_active.load(std::memory_order_relaxed) || !OnRenderThread() || !depth_source.writer_pending) return;
+  depth_source.writer_pending = false;
+  const uint32_t writer = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  LogOnce(OneShot::kMvDepthWriter, "scene depth candidate: resource {:#x} format r32_float {}x{}, first drawn by PS {:#010x} (frame {})", depth_source.resource, depth_source.width,
+          depth_source.height, writer, render.frame);
+}
+
+}  // namespace internal
+
+// on_draw of the DOF downsample (PS 0x70C710BF), which reads the scene depth at t1: confirms or replaces the depth candidate.
+inline bool OnDofDraw(reshade::api::command_list* cmd_list) {
+  using namespace internal;
+  if (!capture_active.load(std::memory_order_relaxed) || !OnRenderThread() || depth_source.verified) return true;
+  depth_source.verified = true;
+  reshade::api::device* device = cmd_list->get_device();
+  const reshade::api::resource_view depth_view =
+      renodx::utils::state::GetBoundResourceView(cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 1);
+  const reshade::api::resource bound = (depth_view.handle != 0 ? device->get_resource_from_view(depth_view) : reshade::api::resource{0});
+  const bool same = bound.handle == depth_source.resource;
+  if (bound.handle != 0 && !same) depth_source.resource = bound.handle;
+  LogOnce(OneShot::kMvDepthVerify, "DOF downsample t1 depth resource {:#x}: {} the candidate {:#x}{}", bound.handle, (same ? "matches" : "differs from"), depth_source.resource,
+          (same ? "" : " (t1 is used instead)"));
+  return true;
+}
+
 // Tracks the bound render targets so the main pass can add the motion vector target without losing the game's.
-inline void OnBindRenderTargets(reshade::api::command_list*, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv) {
+inline void OnBindRenderTargets(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv) {
   if (!internal::capture_active.load(std::memory_order_relaxed) || !internal::LatchRenderThread()) return;
   internal::SyncFrame();
   if (internal::render.rebinding) return;
+  if (count > 0 && rtvs[0].handle != 0) internal::NoteDepthCandidate(cmd_list->get_device(), rtvs[0]);
   internal::render.bound_rtv0 = (count > 0 ? rtvs[0].handle : 0);
   internal::render.bound_rtv1 = (count > 1 ? rtvs[1].handle : 0);
   internal::render.bound_rtv_count = count;
@@ -96,6 +180,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (internal::mv_target.device != device) return;
   if (internal::evidence_staging != nullptr) internal::evidence_staging->Release();
   internal::evidence_staging = nullptr;
+  if (internal::evidence_staging_final != nullptr) internal::evidence_staging_final->Release();
+  internal::evidence_staging_final = nullptr;
   if (internal::mv_target.rtv.handle != 0) device->destroy_resource_view(internal::mv_target.rtv);
   if (internal::mv_target.resource.handle != 0) device->destroy_resource(internal::mv_target.resource);
   internal::mv_target = {};
@@ -124,6 +210,8 @@ inline void ResolveEvidence(ID3D11DeviceContext* context) {
     reshade::log::message(reshade::log::level::warning, std::format("deadrising: mv evidence map failed: {:#x}", static_cast<uint32_t>(result)).c_str());
     evidence_staging->Release();
     evidence_staging = nullptr;
+    if (evidence_staging_final != nullptr) evidence_staging_final->Release();
+    evidence_staging_final = nullptr;
     return;
   }
 
@@ -159,28 +247,55 @@ inline void ResolveEvidence(ID3D11DeviceContext* context) {
   const float p99 = percentile(0.99);
   const float max = (magnitudes.empty() ? 0.f : *std::max_element(magnitudes.begin(), magnitudes.end()));
   const uint64_t pixels = static_cast<uint64_t>(width) * height;
-  if (capture_file != nullptr) {
-    std::fprintf(capture_file, "mv_evidence: size=%ux%u sentinel_fraction=%.6f sentinel=%u non_sentinel=%zu non_finite=%u mv_px_p50=%.4f mv_px_p90=%.4f mv_px_p99=%.4f mv_px_max=%.4f dump=%s\n",
-                 width, height, static_cast<double>(sentinel) / static_cast<double>(pixels), sentinel, magnitudes.size(), non_finite, p50, p90, p99, max, MV_DUMP_PATH);
-    std::fflush(capture_file);
-  }
 
-  std::FILE* dump = nullptr;
-  if (fopen_s(&dump, MV_DUMP_PATH, "wb") == 0 && dump != nullptr) {
+  const auto write_dump = [width, height](const char* path, const D3D11_MAPPED_SUBRESOURCE& texture) {
+    std::FILE* dump = nullptr;
+    if (fopen_s(&dump, path, "wb") != 0 || dump == nullptr) {
+      reshade::log::message(reshade::log::level::warning, std::format("deadrising: mv cannot open {}", path).c_str());
+      return;
+    }
     const std::array<uint32_t, 4> header = {width, height, DXGI_FORMAT_R16G16_FLOAT_VALUE, 0};
     std::fwrite(header.data(), sizeof(uint32_t), header.size(), dump);
     for (uint32_t y = 0; y < height; y++) {
-      std::fwrite(static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, 4, width, dump);
+      std::fwrite(static_cast<const uint8_t*>(texture.pData) + static_cast<size_t>(y) * texture.RowPitch, 4, width, dump);
     }
     std::fclose(dump);
-  } else {
-    reshade::log::message(reshade::log::level::warning, std::format("deadrising: mv cannot open {}", MV_DUMP_PATH).c_str());
+  };
+  write_dump(MV_DUMP_PATH, mapped);
+
+  // The final MV texture (sentinel replaced by the fill pass) was copied in the same frame; its sentinel fraction is expected to be 0. The copy was queued a frame ago, so the blocking map does not stall.
+  double final_sentinel_fraction = -1.0;
+  if (evidence_staging_final != nullptr) {
+    D3D11_MAPPED_SUBRESOURCE final_mapped;
+    if (SUCCEEDED(context->Map(evidence_staging_final, 0, D3D11_MAP_READ, 0, &final_mapped))) {
+      uint32_t final_sentinel = 0;
+      for (uint32_t y = 0; y < height; y++) {
+        const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(final_mapped.pData) + static_cast<size_t>(y) * final_mapped.RowPitch);
+        for (uint32_t x = 0; x < width; x++) {
+          if (std::fabs(HalfToFloat(row[x * 2])) >= SENTINEL_THRESHOLD) final_sentinel++;
+        }
+      }
+      final_sentinel_fraction = static_cast<double>(final_sentinel) / static_cast<double>(pixels);
+      write_dump(FINAL_MV_DUMP_PATH, final_mapped);
+      context->Unmap(evidence_staging_final, 0);
+    }
+    evidence_staging_final->Release();
+    evidence_staging_final = nullptr;
+  }
+
+  if (capture_file != nullptr) {
+    std::fprintf(capture_file,
+                 "mv_evidence: size=%ux%u sentinel_fraction=%.6f sentinel=%u non_sentinel=%zu non_finite=%u mv_px_p50=%.4f mv_px_p90=%.4f mv_px_p99=%.4f mv_px_max=%.4f dump=%s final_sentinel_fraction=%.6f final_dump=%s copy_frame=%llu raw_frame=%llu final_frame=%llu final_stale=%d\n",
+                 width, height, static_cast<double>(sentinel) / static_cast<double>(pixels), sentinel, magnitudes.size(), non_finite, p50, p90, p99, max, MV_DUMP_PATH, final_sentinel_fraction,
+                 FINAL_MV_DUMP_PATH, static_cast<unsigned long long>(evidence_copy_frame), static_cast<unsigned long long>(evidence_copy_frame - 1),
+                 static_cast<unsigned long long>(evidence_final_frame), static_cast<int>(evidence_final_frame != evidence_copy_frame - 1));
+    std::fflush(capture_file);
   }
   context->Unmap(evidence_staging, 0);
   evidence_staging->Release();
   evidence_staging = nullptr;
-  reshade::log::message(reshade::log::level::info, std::format("deadrising: mv evidence written ({}x{}, sentinel fraction {:.4f})", width, height,
-                                                               static_cast<double>(sentinel) / static_cast<double>(pixels)).c_str());
+  reshade::log::message(reshade::log::level::info, std::format("deadrising: mv evidence written ({}x{}, sentinel fraction {:.4f}, final sentinel fraction {:.4f})", width, height,
+                                                               static_cast<double>(sentinel) / static_cast<double>(pixels), final_sentinel_fraction).c_str());
 }
 
 }  // namespace internal
@@ -196,6 +311,8 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
   if (mv_target.device != device || mv_target.width != width || mv_target.height != height) {
     if (evidence_staging != nullptr) evidence_staging->Release();
     evidence_staging = nullptr;
+    if (evidence_staging_final != nullptr) evidence_staging_final->Release();
+    evidence_staging_final = nullptr;
     mv_evidence_requested.store(false, std::memory_order_relaxed);
     if (mv_target.device != nullptr) {
       if (mv_target.rtv.handle != 0) mv_target.device->destroy_resource_view(mv_target.rtv);
@@ -234,6 +351,10 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
       source->GetDevice(&native_device);
       if (native_device != nullptr && SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &evidence_staging))) {
         context->CopyResource(evidence_staging, source);
+        if (final_mv_resource != 0 && SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &evidence_staging_final))) {
+          context->CopyResource(evidence_staging_final, reinterpret_cast<ID3D11Texture2D*>(final_mv_resource));
+          evidence_final_frame = final_mv_frame;
+        }
         evidence_copy_frame = render.frame;
         LogOnce(OneShot::kMvEvidence, "motion vector evidence copy queued at frame {}", render.frame);
       }
@@ -322,12 +443,14 @@ inline void HandleMainPassDraw(reshade::api::command_list* cmd_list) {
 }  // namespace internal
 
 inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+  internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);
   internal::HandleMainPassDraw(cmd_list);
   return false;
 }
 
 inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+  internal::NoteDepthDraw(cmd_list);
   internal::HandleDraw(cmd_list);
   internal::HandleMainPassDraw(cmd_list);
   return false;

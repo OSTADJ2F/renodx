@@ -32,6 +32,7 @@
 #include "./bloom_fft.hpp"
 #include "./exe_patches.hpp"
 #include "./mv_capture.hpp"
+#include "./mv_fill.hpp"
 #include "./mv_targets.hpp"
 #include "./shared.h"
 #include "./ui.hpp"
@@ -43,6 +44,7 @@ namespace settings_ui = renodx::utils::settings;
 
 ShaderInjectData shader_injection;
 float bloom_radius = 1.25f;
+float mv_view = 0.f;
 
 // Hook of the bloom composite draw (PS 0xF45BE8CF). In FFT mode the scene is convolved here and bound to t4 for the shader;
 // when the chain fails the shader falls back to the game's bloom.
@@ -64,6 +66,15 @@ bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+// Post chain draws that carry the motion vector work (it must not depend on the bloom path, which differs indoors and outdoors).
+void OnDepthResolveDrawn(reshade::api::command_list* cmd_list) {
+  deadrising_mv::RunFill(cmd_list);
+}
+
+void OnFinalCopyDrawn(reshade::api::command_list* cmd_list) {
+  deadrising_mv::OnFinalCopyDrawn(cmd_list, static_cast<uint32_t>(mv_view));
+}
+
 #include "./mv/mv_vs_shaders.h"
 
 // The generated shadow receiver and alpha coverage lists are static tables too: one initializer holding every entry needs a
@@ -79,7 +90,11 @@ inline constexpr StaticShader GENERATED_SHADERS[] = {
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x2A7B54B6),  // XfFilter levels
-    CustomShaderEntry(0x70C710BF),  // DOF downsample (BGRA8, HDR-safe encode)
+    {0x70C710BF, []() {
+       auto shader = renodx::mods::shader::CreateCustomShader(0x70C710BF, __0x70C710BF);  // DOF downsample (BGRA8, HDR-safe encode)
+       shader.on_draw = &deadrising_mv::OnDofDraw;
+       return shader;
+     }()},
     CustomShaderEntry(0x4481B275),  // DOF composite (decode)
     CustomShaderEntry(0x7022789E),  // Poisson DOF (decode)
     CustomShaderEntry(0x738B7C7D),  // HSV shift filter (HDR-safe)
@@ -93,6 +108,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xC968475B),  // XfWater UnderWaterPS (HDR scattering)
     CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
     {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
+    {0x074A7CBC, {.crc32 = 0x074A7CBC, .on_drawn = &OnDepthResolveDrawn}},  // scene depth resolve (r32_float): fills the final motion vectors
+    {0xEF8F5A21, {.crc32 = 0xEF8F5A21, .on_drawn = &OnFinalCopyDrawn}},  // scene/final copy: the final one draws the motion vector debug view
     // CustomSwapchainShader(0x00000000),
     // BypassShaderEntry(0x00000000),
     // __ALL_CUSTOM_SHADERS
@@ -675,6 +692,18 @@ settings_ui::Settings settings = {
         .labels = {"Off", "On"},
     },
     new settings_ui::Setting{
+        .key = "MvView",
+        .binding = &mv_view,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Motion Vectors View",
+        .section = ADVANCED_SECTION,
+        .tooltip = "Shows the final motion vectors instead of the picture (drawn at the final copy). Needs Motion Vectors On.\n"
+                   "Vectors: red and green are the motion (0.01 of the screen is full scale, mid grey is still), blue is its length.\n"
+                   "Magnitude: grey, 2 pixels of motion is white.",
+        .labels = {"Off", "Vectors", "Magnitude"},
+    },
+    new settings_ui::Setting{
         .key = "MvPaletteLines",
         .binding = &mv_palette_lines,
         .value_type = settings_ui::SettingValueType::INTEGER,
@@ -967,6 +996,7 @@ void OnDestroyDevice(reshade::api::device* device) {
     return true;
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
+  deadrising_mv::OnFillDestroyDevice(device);
   deadrising_mv::OnDestroyDevice(device);
 }
 

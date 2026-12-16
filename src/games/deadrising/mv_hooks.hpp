@@ -86,6 +86,15 @@ enum class OneShot : uint32_t {
   kMvVerifyLater,
   kMvBlended,
   kMvEvidence,
+  kMvDepthWriter,
+  kMvDepthVerify,
+  kMvFillCreated,
+  kMvFillMath,
+  kMvFillNoDepth,
+  kMvFillSkipped,
+  kMvFillFailed,
+  kMvDebugDrawn,
+  kMvDebugFailed,
   kCount,
 };
 
