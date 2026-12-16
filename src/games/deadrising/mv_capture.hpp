@@ -50,6 +50,8 @@ constexpr uint32_t MAP_FACTOR_BYTE_OFFSET = 271 * 16;
 constexpr uint32_t PREV_WORLD_BYTE_OFFSET = 32 * 16;
 constexpr uint32_t PREV_VIEW_PROJ_BYTE_OFFSET = 43 * 16;
 constexpr uint32_t TEST_PARAM_BYTE_OFFSET = 49 * 16;
+// The velocity pass reads gXfVelocityFactor (c287); the main pass VS that also read the three slots above are not skipped.
+constexpr uint32_t VELOCITY_FACTOR_BYTE_OFFSET = 287 * 16;
 constexpr float CAMERA_RESET_DISTANCE = 200.f;
 constexpr float CAMERA_RESET_DEGREES = 30.f;
 constexpr uint32_t SVF_USED = 2;
@@ -62,8 +64,31 @@ constexpr uint32_t MAX_CAMERA_CANDIDATES = 4;
 
 struct PipelineMaterial {
   bool view_proj_used;
-  bool uses_prev;  // the VS reads gXfPrevWorld, gXfPrevViewProj or gXfTestParam (the velocity pass): its b0 is left alone
+  bool is_velocity_vs;  // the VS reads gXfVelocityFactor (the game's own velocity pass): its b0 is left alone
 };
+
+// Largest |D - I| of any delta written since the log was armed; logged when the armed run finishes.
+inline std::atomic<float> delta_max_deviation = 0.f;
+
+// out = prev * inverse(cur) for two affine 3x4 row-major matrices ([R|t] rows). Returns false and leaves out alone if cur's 3x3 is singular (|det| < 1e-8).
+inline bool ComposeDelta(const float* prev, const float* cur, float* out) {
+  const float a = cur[0], b = cur[1], c = cur[2], d = cur[4], e = cur[5], f = cur[6], g = cur[8], h = cur[9], i = cur[10];
+  const float cof00 = e * i - f * h, cof01 = f * g - d * i, cof02 = d * h - e * g;
+  const float det = a * cof00 + b * cof01 + c * cof02;
+  if (!(std::fabs(det) >= 1e-8f)) return false;
+  const float inv_det = 1.f / det;
+  const float inv[9] = {cof00 * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det,
+                        cof01 * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det,
+                        cof02 * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det};
+  const float inv_t[3] = {-(inv[0] * cur[3] + inv[1] * cur[7] + inv[2] * cur[11]), -(inv[3] * cur[3] + inv[4] * cur[7] + inv[5] * cur[11]),
+                          -(inv[6] * cur[3] + inv[7] * cur[7] + inv[8] * cur[11])};
+  for (uint32_t row = 0; row < 3; row++) {
+    const float* p = prev + row * 4;
+    for (uint32_t col = 0; col < 3; col++) out[row * 4 + col] = p[0] * inv[col] + p[1] * inv[3 + col] + p[2] * inv[6 + col];
+    out[row * 4 + 3] = p[0] * inv_t[0] + p[1] * inv_t[1] + p[2] * inv_t[2] + p[3];
+  }
+  return true;
+}
 
 constexpr uint64_t DRAW_BUFFER_SIZE = 6144;
 constexpr uint32_t CAMERA_OFFSET = 0;
@@ -111,6 +136,7 @@ struct FrameStats {
   uint32_t spawn_invalid;
   uint32_t unassociated_draws;
   uint32_t prev_writes;
+  uint32_t delta_nonidentity;  // gXfPrevWorld deltas written that differ from identity
   uint32_t skipped_uses_prev;
   uint32_t rtv1_rebinds;
   uint32_t rtv1_verified;  // sampled main-pass draws whose native slot 1 is the MV RTV
@@ -124,7 +150,7 @@ struct FrameStats {
 struct VsRecord {
   std::atomic<uint32_t> hash;
   bool view_proj_used;
-  bool uses_prev;
+  bool is_velocity_vs;
   uint32_t draws;
   uint32_t draws_with_ps;
   uint32_t palette_hits;
@@ -256,10 +282,10 @@ inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
 
   cached = {.pipeline = pipeline_handle, .epoch = epoch, .record = -1};
   bool view_proj_used = false;
-  bool uses_prev = false;
+  bool is_velocity_vs = false;
   const bool is_material = material_pipelines.if_contains(pipeline_handle, [&](const auto& pair) {
     view_proj_used = pair.second.view_proj_used;
-    uses_prev = pair.second.uses_prev;
+    is_velocity_vs = pair.second.is_velocity_vs;
   });
   if (!is_material) return cached;
 
@@ -270,10 +296,10 @@ inline const VsCacheEntry& ResolveVs(uint64_t pipeline_handle) {
   if (cached.record < 0 && vs_record_count < MAX_VS_RECORDS) {
     VsRecord& added = vs_records[vs_record_count];
     added.view_proj_used = view_proj_used;
-    added.uses_prev = uses_prev;
+    added.is_velocity_vs = is_velocity_vs;
     added.hash.store(vs_hash, std::memory_order_relaxed);
     cached.record = static_cast<int32_t>(vs_record_count++);
-    LogOnce(OneShot::kMaterialDraw, "first material VS resolved: vs={:#010x} uses_viewproj={} uses_prev={}", vs_hash, view_proj_used, uses_prev);
+    LogOnce(OneShot::kMaterialDraw, "first material VS resolved: vs={:#010x} uses_viewproj={} is_velocity_vs={}", vs_hash, view_proj_used, is_velocity_vs);
   } else if (cached.record < 0) {
     LogOnce(OneShot::kVsRecordsFull, "material VS record table full ({} entries)", MAX_VS_RECORDS);
   }
@@ -392,7 +418,7 @@ inline void SyncFrame() {
     std::fprintf(capture_file,
                  "frame %llu: unmaps=%u "
                  "unmaps_vs_material=%u consumed=%u consumed_same_vs=%u maps_material_vs=%u pending_miss_at_unmap=%u node_probe_avg=%.2f node_multi_cell=%u palette_vs_c271x=%u node_fallbacks=%u fallback_hits=%u late_index_builds=%u index_records=%u node_index_build_us=%.1f node_setups=%u material_draws=%u no_ps=%u static=%u skinned=%u palette_hit=%u palette_miss=%u spawn_invalid=%u "
-                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
+                 "unassociated=%u max_palette_delta=%.5g t0=%#llx prev_t0=%#llx ring_advanced=%d t0_variants=%u distinct_vs=%d camera_votes=%u/%u candidates=%u prev_writes=%u delta_nonidentity=%u skipped_uses_prev=%u rtv1_rebinds=%u rtv1_verified=%u t2_pushes=%u camera_reset=%d camera_delta=%.5g camera_angle=%.4g camera=%s\n%s",
                  static_cast<unsigned long long>(render.frame), timing.unmaps, timing.unmaps_vs_material, timing.consumed_draws, timing.consumed_same_vs, timing.maps_material_vs,
                  timing.pending_miss_at_unmap, (timing.node_lookups != 0 ? static_cast<double>(timing.node_probes) / timing.node_lookups : 0.0), timing.node_multi_cell, timing.palette_vs_c271x, timing.node_fallbacks, timing.fallback_hits, timing.late_index_builds, timing.index_records,
                  static_cast<double>(timing.index_build) / ticks_per_us,
@@ -401,7 +427,7 @@ inline void SyncFrame() {
                  stats.palette_hits, stats.palette_misses, stats.spawn_invalid, stats.unassociated_draws, stats.max_palette_delta,
                  static_cast<unsigned long long>(render.frame_t0), static_cast<unsigned long long>(render.previous_t0), static_cast<int>(ring_advanced),
                  render.frame_t0_variants, std::popcount(render.frame_vs_mask), winner_votes, runner_up_votes, render.candidate_count,
-                 stats.prev_writes, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
+                 stats.prev_writes, stats.delta_nonidentity, stats.skipped_uses_prev, stats.rtv1_rebinds, stats.rtv1_verified, stats.t2_pushes, static_cast<int>(render.camera_reset), render.camera_delta, render.camera_angle,
                  camera.c_str(), render.lines.c_str());
     std::fflush(capture_file);
   }
@@ -707,14 +733,21 @@ inline void OnUnmapBufferRegion(reshade::api::device*, reshade::api::resource re
     entry.motion.prev_valid = true;
   }
 
-  if (vs.uses_prev) {
+  if (vs.is_velocity_vs) {
     internal::render.stats.skipped_uses_prev++;
-    internal::LogOnce(internal::OneShot::kSkippedUsesPrev, "VS {:#010x} reads the previous-frame constants (velocity pass): its b0 is not written", vs.hash.load(std::memory_order_relaxed));
+    internal::LogOnce(internal::OneShot::kSkippedUsesPrev, "VS {:#010x} skipped by rule gXfVelocityFactor used (RDEF c287): its b0 is not written", vs.hash.load(std::memory_order_relaxed));
   } else {
     // gXfPrevWorld (c32..c34), gXfPrevViewProj (c43..c46) and gXfTestParam (c49), unwritten in the main pass. The shader sees the class as 0 static, 1 skinned, 2 constant palette.
-    const bool has_prev_pose = entry.motion.cls == DrawClass::kConstantPalette && entry.motion.prev_valid;
-    const float* prev_pose = (has_prev_pose ? entry.motion.prev_joint0 : entry.joint0);
-    std::memcpy(bytes + internal::PREV_WORLD_BYTE_OFFSET, prev_pose, 12 * sizeof(float));
+    // gXfPrevWorld holds the delta D with prev_pos = D * cur_world_pos: prevJoint0 * inverse(curJoint0) for a constant palette with a previous pose, identity otherwise.
+    std::array<float, 12> delta = internal::IDENTITY_3X4;
+    if (entry.motion.cls == DrawClass::kConstantPalette && entry.motion.prev_valid) internal::ComposeDelta(entry.motion.prev_joint0, entry.joint0, delta.data());
+    std::memcpy(bytes + internal::PREV_WORLD_BYTE_OFFSET, delta.data(), sizeof(delta));
+    if (!internal::Close12(delta.data(), internal::IDENTITY_3X4.data())) {
+      internal::render.stats.delta_nonidentity++;
+      float deviation = 0.f;
+      for (size_t i = 0; i < delta.size(); i++) deviation = std::max(deviation, std::fabs(delta[i] - internal::IDENTITY_3X4[i]));
+      if (deviation > internal::delta_max_deviation.load(std::memory_order_relaxed)) internal::delta_max_deviation.store(deviation, std::memory_order_relaxed);
+    }
     const bool has_prev_camera = internal::render.has_previous_camera;
     if (has_prev_camera) {
       std::memcpy(bytes + internal::PREV_VIEW_PROJ_BYTE_OFFSET, internal::render.previous_camera.data(), 16 * sizeof(float));
@@ -848,7 +881,7 @@ inline void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout,
       bool has_joint_world = false;
       bool has_map_factor = false;
       bool view_proj_used = false;
-      bool uses_prev = false;
+      bool is_velocity_vs = false;
       for (uint32_t v = 0; v < variable_count; v++) {
         uint32_t variable_name = 0;
         uint32_t start = 0;
@@ -863,13 +896,12 @@ inline void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout,
           has_joint_world = true;
         } else if (name == "gXfMatrixMapFactor" && start == internal::MAP_FACTOR_BYTE_OFFSET) {
           has_map_factor = true;
-        } else if ((name == "gXfPrevWorld" && start == internal::PREV_WORLD_BYTE_OFFSET) || (name == "gXfPrevViewProj" && start == internal::PREV_VIEW_PROJ_BYTE_OFFSET) ||
-                   (name == "gXfTestParam" && start == internal::TEST_PARAM_BYTE_OFFSET)) {
-          uses_prev |= (flags & internal::SVF_USED) != 0;
+        } else if (name == "gXfVelocityFactor" && start == internal::VELOCITY_FACTOR_BYTE_OFFSET) {
+          is_velocity_vs |= (flags & internal::SVF_USED) != 0;
         }
       }
       if (has_view_proj && has_joint_world && has_map_factor) {
-        internal::material_pipelines.insert_or_assign(pipeline.handle, internal::PipelineMaterial{.view_proj_used = view_proj_used, .uses_prev = uses_prev});
+        internal::material_pipelines.insert_or_assign(pipeline.handle, internal::PipelineMaterial{.view_proj_used = view_proj_used, .is_velocity_vs = is_velocity_vs});
         internal::LogOnce(internal::OneShot::kMaterialPipeline, "first material VS pipeline {:#x}: gXfViewProj used={}", pipeline.handle, view_proj_used);
       }
       return;
@@ -974,6 +1006,7 @@ inline void OnPresent() {
       }
       timing_sum = {};
       timing_frames = 0;
+      delta_max_deviation.store(0.f, std::memory_order_relaxed);
       sum_frame_material_draws = 0;
       LARGE_INTEGER qpc_frequency;
       QueryPerformanceFrequency(&qpc_frequency);
@@ -1059,6 +1092,9 @@ inline void OnPresent() {
         std::fprintf(capture_file, "summary %s minus OFF: render_thread_us=%+.1f worker_us=%+.1f present_interval_us=%+.1f\n", MODE_NAMES[mode], bucket.render_us / n - off.render_us / off_n,
                      bucket.worker_us / n - off.worker_us / off_n, bucket.interval_us / n - off.interval_us / off_n);
       }
+      const float delta_max = delta_max_deviation.load(std::memory_order_relaxed);
+      std::fprintf(capture_file, "delta_max_deviation=%.6g\n", delta_max);
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: mv gXfPrevWorld delta max |D - I| this arm = {:.6g}", delta_max).c_str());
       std::fclose(capture_file);
       capture_file = nullptr;
       CloseHandle(ab.render_handle);

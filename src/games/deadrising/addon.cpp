@@ -64,6 +64,19 @@ bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+#include "./mv/mv_vs_shaders.h"
+
+// The generated shadow receiver and alpha coverage lists are static tables too: one initializer holding every entry needs a
+// stack frame larger than the exe's 1 MB reserve.
+#pragma push_macro("CustomShaderEntry")
+#undef CustomShaderEntry
+#define CustomShaderEntry(crc32) {crc32, __##crc32}
+inline constexpr StaticShader GENERATED_SHADERS[] = {
+#include "./shadow_receiver_shaders.h"
+#include "./alpha_coverage_shaders.h"
+};
+#pragma pop_macro("CustomShaderEntry")
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x2A7B54B6),  // XfFilter levels
     CustomShaderEntry(0x70C710BF),  // DOF downsample (BGRA8, HDR-safe encode)
@@ -80,8 +93,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xC968475B),  // XfWater UnderWaterPS (HDR scattering)
     CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
     {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
-#include "./shadow_receiver_shaders.h"
-#include "./alpha_coverage_shaders.h"
     // CustomSwapchainShader(0x00000000),
     // BypassShaderEntry(0x00000000),
     // __ALL_CUSTOM_SHADERS
@@ -1118,6 +1129,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::state::use_snapshot = true;
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    for (const auto& table : {std::span<const StaticShader>(MV_VS_ALIASES), std::span<const StaticShader>(GENERATED_SHADERS)}) {
+      for (const auto& shader : table) {
+        custom_shaders.emplace(shader.hash, renodx::mods::shader::CreateCustomShader(shader.hash, shader.code));
+      }
+    }
+  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;
