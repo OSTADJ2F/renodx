@@ -35,4 +35,15 @@ inline bool DrawCaption(const char* text) {
   return false;
 }
 
+// Wrapped setup note shown above a setting.
+inline bool DrawNote(const char* text) {
+  ImGui::PushStyleColor(ImGuiCol_Text, WithAlpha(OFF_WHITE, 0.7f));
+  ImGui::PushTextWrapPos(0.f);
+  ImGui::TextUnformatted(text);
+  ImGui::PopTextWrapPos();
+  ImGui::PopStyleColor();
+  ImGui::Spacing();
+  return false;
+}
+
 }  // namespace poptrilogy_ui

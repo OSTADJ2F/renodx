@@ -30,9 +30,11 @@
 #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./ffx_dlss.hpp"
 #include "./shared.h"
 #include "./spec_constants.hpp"
 #include "./ui.hpp"
+#include "./vk_ngx.hpp"
 
 #pragma comment(lib, "dxgi.lib")
 
@@ -46,15 +48,17 @@ renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 ShaderInjectData shader_injection;
 
 float ambient_occlusion_mode = 1.f;
+float upscaler_mode = 1.f;
 
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
 constexpr const char* HUE_CORRECTION_SECTION = "Hue Correction";
 constexpr const char* COLOR_GRADING_SECTION = "Color Grading";
+constexpr const char* UPSCALING_AO_SECTION = "Upscaling & AO";
 constexpr const char* EFFECTS_SECTION = "Effects";
 constexpr const char* FMV_SECTION = "FMV";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 6> SECTIONS = {TONE_MAPPING_SECTION, HUE_CORRECTION_SECTION, COLOR_GRADING_SECTION, EFFECTS_SECTION, FMV_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 7> SECTIONS = {TONE_MAPPING_SECTION, HUE_CORRECTION_SECTION, COLOR_GRADING_SECTION, UPSCALING_AO_SECTION, EFFECTS_SECTION, FMV_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-poptrilogy-ui";
 
 // Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
@@ -92,6 +96,15 @@ settings_ui::Setting* SectionHeader(const char* section, const char* caption) {
       .section = section,
       .tint = ui::TINT_SECTION,
       .on_draw = [caption]() { return ui::DrawCaption(caption); },
+  };
+}
+
+settings_ui::Setting* SetupNote(const char* section, const char* for_setting, const char* text) {
+  return new settings_ui::Setting{
+      .value_type = settings_ui::SettingValueType::CUSTOM,
+      .label = std::format("##{} {} note", section, for_setting),
+      .section = section,
+      .on_draw = [text]() { return ui::DrawNote(text); },
   };
 }
 
@@ -312,7 +325,24 @@ settings_ui::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
     },
-    SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
+    SectionHeader(UPSCALING_AO_SECTION, "NVIDIA DLSS and CORTAO ambient occlusion."),
+    SetupNote(UPSCALING_AO_SECTION, "Upscaler",
+              "Setup: 1) In OpenJade's graphics settings, turn on FSR and choose the quality level there (Native AA = DLAA). "
+              "2) Put nvngx_dlss.dll in the game folder, next to openjade.exe. 3) Set Upscaler to DLSS below. "
+              "Needs an NVIDIA RTX GPU; without one, or without the DLL, the game keeps using FSR."),
+    new renodx::utils::settings::Setting{
+        .key = "UpscalerMode",
+        .binding = &upscaler_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Upscaler",
+        .section = UPSCALING_AO_SECTION,
+        .labels = {"OpenJade FSR", "DLSS"},
+    },
+    SetupNote(UPSCALING_AO_SECTION, "Ambient Occlusion",
+              "Setup: set Ambient Occlusion to GTAO in OpenJade's graphics settings, then choose CORTAO below. "
+              "CORTAO (Circular Occluder Ray-Traced AO) by Daniel Isheden, MIT license."),
     new renodx::utils::settings::Setting{
         .key = "AmbientOcclusionMode",
         .binding = &ambient_occlusion_mode,
@@ -320,10 +350,10 @@ settings_ui::Settings settings = {
         .default_value = 1.f,
         .can_reset = true,
         .label = "Ambient Occlusion",
-        .section = EFFECTS_SECTION,
-        .tooltip = "Replaces OpenJade's GTAO with CORTAO (Circular Occluder Ray-Traced AO by Daniel Isheden, MIT). Only applies when OpenJade's ambient occlusion setting is GTAO.",
+        .section = UPSCALING_AO_SECTION,
         .labels = {"OpenJade GTAO", "CORTAO"},
     },
+    SectionHeader(EFFECTS_SECTION, "Bloom, diffusion, grain and gamut."),
     new renodx::utils::settings::Setting{
         .key = "BloomDiffusionBlend",
         .binding = &shader_injection.bloom_linear,
@@ -605,6 +635,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::random::binds.push_back(&shader_injection.random_1);
 
       poptrilogy::spec_constants::Register();
+      poptrilogy::ngx::Install();
+      poptrilogy::ffx_dlss::Install(&upscaler_mode);
 
       // Scene HDR is always on in HDR output; the shaders still read the field.
       shader_injection.scene_hdr = 1.f;
@@ -700,6 +732,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
       poptrilogy::spec_constants::Unregister();
+      poptrilogy::ngx::Shutdown();
       reshade::unregister_addon(h_module);
       break;
   }
