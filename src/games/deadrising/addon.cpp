@@ -34,6 +34,7 @@
 #include "./upscale_mip_bias.hpp"
 #include "./upscale_patch.hpp"
 #include "./upscale_post.hpp"
+#include "./motion_blur.hpp"
 #include "./mv_capture.hpp"
 #include "./mv_fill.hpp"
 #include "./mv_pairs.hpp"
@@ -49,6 +50,10 @@ namespace settings_ui = renodx::utils::settings;
 ShaderInjectData shader_injection;
 float bloom_radius = 1.25f;
 float mv_view = 0.f;
+float motion_blur_object = 1.f;
+float motion_blur_camera = 0.f;
+float motion_blur_exposure_seconds = 0.5f / 60.f;
+float motion_blur_quality = 2.f;
 
 // Hook of the bloom composite draw (PS 0xF45BE8CF). In FFT mode the scene is convolved here and bound to t4 for the shader;
 // when the chain fails the shader falls back to the game's bloom.
@@ -86,6 +91,17 @@ void OnDepthResolveDrawn(reshade::api::command_list* cmd_list) {
   deadrising_mv::OnPairFillPoint(cmd_list);
 }
 
+// First 0xEF8F5A21 draw of the frame (post-chain scene copy, before bloom): the mod motion blur runs on its t0.
+bool OnSceneCopyDraw(reshade::api::command_list* cmd_list) {
+  constexpr std::array<uint32_t, 4> SAMPLES_PER_SIDE = {8, 12, 16, 24};
+  deadrising_motion_blur::OnSceneCopyDraw(cmd_list, {.enabled = shader_injection.custom_motion_blur_active != 0.f,
+                                                     .exposure_seconds = motion_blur_exposure_seconds,
+                                                     .object = motion_blur_object,
+                                                     .camera = motion_blur_camera,
+                                                     .samples_per_side = SAMPLES_PER_SIDE[std::min<size_t>(static_cast<size_t>(motion_blur_quality), SAMPLES_PER_SIDE.size() - 1)]});
+  return true;
+}
+
 void OnFinalCopyDrawn(reshade::api::command_list* cmd_list) {
   deadrising_mv::OnFinalCopyDrawn(cmd_list, static_cast<uint32_t>(mv_view));
 }
@@ -105,6 +121,7 @@ inline constexpr StaticShader GENERATED_SHADERS[] = {
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x2A7B54B6),  // XfFilter levels
+    CustomShaderEntry(0xE9297461),  // game motion blur: passes the scene through while the mod motion blur runs
     {0x70C710BF, []() {
        auto shader = renodx::mods::shader::CreateCustomShader(0x70C710BF, __0x70C710BF);  // DOF downsample (BGRA8, HDR-safe encode)
        shader.on_draw = &deadrising_mv::OnDofDraw;
@@ -125,7 +142,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
     {0x074A7CBC, {.crc32 = 0x074A7CBC, .on_drawn = &OnDepthResolveDrawn}},  // scene depth resolve (r32_float): fills the final motion vectors
     {0xB386E93D, {.crc32 = 0xB386E93D, .on_draw = &OnHudDraw}},  // HUD pixel shader: viewport evidence for the render-size test
-    {0xEF8F5A21, {.crc32 = 0xEF8F5A21, .on_drawn = &OnFinalCopyDrawn}},  // scene/final copy: the final one draws the motion vector debug view
+    {0xEF8F5A21, {.crc32 = 0xEF8F5A21, .on_draw = &OnSceneCopyDraw, .on_drawn = &OnFinalCopyDrawn}},  // scene/final copy: the final one draws the motion vector debug view
     // CustomSwapchainShader(0x00000000),
     // BypassShaderEntry(0x00000000),
     // __ALL_CUSTOM_SHADERS
@@ -150,9 +167,10 @@ constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
 constexpr const char* UPSCALING_SECTION = "Upscaling";
 constexpr const char* ADVANCED_SECTION = "Advanced";
+constexpr const char* MOTION_BLUR_SECTION = "Motion Blur";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 8> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, UPSCALING_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 9> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, MOTION_BLUR_SECTION, UPSCALING_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
 
 constexpr float UPSCALER_OFF = 0.f;
@@ -527,6 +545,81 @@ settings_ui::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
 
+    // Motion Blur
+    SectionHeader(MOTION_BLUR_SECTION, "Per-object blur from the game's motion vectors. Replaces the game's own motion blur."),
+    new settings_ui::Setting{
+        .key = "MotionBlur",
+        .binding = &shader_injection.custom_motion_blur_active,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Motion Blur",
+        .section = MOTION_BLUR_SECTION,
+        .tooltip = "Turns the mod's motion blur on and replaces the game's own motion blur. Needs the game's Anti-Aliasing option set to something other than MSAA.\n"
+                   "Default: On",
+        .labels = {"Off", "On"},
+    },
+    new settings_ui::Setting{
+        .key = "MotionBlurStrength",
+        .binding = &motion_blur_exposure_seconds,
+        .default_value = 50.f,
+        .label = "Blur Strength",
+        .section = MOTION_BLUR_SECTION,
+        .tooltip = "How long the blur streaks are. 50% is a 1/120 s shutter (a 180 degree film shutter at 60 fps). "
+                   "The blur looks the same at any frame rate.\n"
+                   "Default: 50",
+        .parse = [](float value) { return (value / 100.f) / 60.f; },
+        .is_visible = []() { return shader_injection.custom_motion_blur_active != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "MotionBlurObject",
+        .binding = &motion_blur_object,
+        .default_value = 100.f,
+        .label = "Moving Objects",
+        .section = MOTION_BLUR_SECTION,
+        .tooltip = "How much moving characters, zombies and thrown items are blurred.\n"
+                   "Default: 100",
+        .parse = [](float value) { return value / 100.f; },
+        .is_visible = []() { return shader_injection.custom_motion_blur_active != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "MotionBlurCamera",
+        .binding = &motion_blur_camera,
+        .default_value = 0.f,
+        .label = "Camera Movement",
+        .section = MOTION_BLUR_SECTION,
+        .tooltip = "How much turning or moving the camera blurs the whole picture.\n"
+                   "Default: 0",
+        .parse = [](float value) { return value / 100.f; },
+        .is_visible = []() { return shader_injection.custom_motion_blur_active != 0.f; },
+    },
+    new settings_ui::Setting{
+        .key = "MotionBlurQuality",
+        .binding = &motion_blur_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 2.f,
+        .can_reset = true,
+        .label = "Quality",
+        .section = MOTION_BLUR_SECTION,
+        .tooltip = "Samples taken along each side of the blur: Low 8, Medium 12, High 16, Ultra 24. Higher is smoother and costs more GPU time.\n"
+                   "Default: High",
+        .labels = {"Low", "Medium", "High", "Ultra"},
+        .is_visible = []() { return shader_injection.custom_motion_blur_active != 0.f; },
+    },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "##MotionBlurStatus",
+        .section = MOTION_BLUR_SECTION,
+        .on_draw = []() {
+          const bool active = deadrising_motion_blur::StatusActive();
+          ImGui::PushStyleColor(ImGuiCol_Text, ui::WithAlpha(ui::OFF_WHITE, active ? 0.55f : 0.9f));
+          ImGui::Text("Status: %s", deadrising_motion_blur::StatusText());
+          ImGui::PopStyleColor();
+          return false;
+        },
+        .is_visible = []() { return shader_injection.custom_motion_blur_active != 0.f; },
+    },
+
     // Display Output
     SectionHeader(DISPLAY_OUTPUT_SECTION, "Output color space."),
     new settings_ui::Setting{
@@ -862,6 +955,11 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("MSAAResolve", 0.f);
   renodx::utils::settings::UpdateSetting("ShadowFiltering", 0.f);
   renodx::utils::settings::UpdateSetting("AlphaToCoverage", 0.f);
+  renodx::utils::settings::UpdateSetting("MotionBlur", 0.f);
+  renodx::utils::settings::UpdateSetting("MotionBlurObject", 100.f);
+  renodx::utils::settings::UpdateSetting("MotionBlurCamera", 0.f);
+  renodx::utils::settings::UpdateSetting("MotionBlurStrength", 50.f);
+  renodx::utils::settings::UpdateSetting("MotionBlurQuality", 2.f);
   renodx::utils::settings::UpdateSetting("BloomMode", 0.f);
 }
 
@@ -1088,6 +1186,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   });
   deadrising_bloom_fft::OnDestroyDevice(device);
   deadrising_mv::OnFillDestroyDevice(device);
+  deadrising_motion_blur::OnMotionBlurDestroyDevice(device);
   deadrising_upscale::OnMipBiasDestroyDevice(device);
   deadrising_upscale::OnUpscaleDestroyDevice(device);
   deadrising_mv::OnPairsDestroyDevice(device);

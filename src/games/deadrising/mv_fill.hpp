@@ -146,6 +146,11 @@ inline reshade::api::resource_view FinalMvView() {
   return (internal::fill.valid_frame == internal::render.frame ? internal::fill.final_srv : reshade::api::resource_view{0});
 }
 
+// The scene depth SRV the fill used (r32_float, screen size once the upscale stretched it); a null handle when this frame's fill had no depth.
+inline reshade::api::resource_view FinalDepthView() {
+  return (internal::fill.valid_frame == internal::render.frame ? internal::fill.depth_srv : reshade::api::resource_view{0});
+}
+
 // Runs the fill pass (call after the depth resolve draw, once per frame; later calls in the frame do nothing). Returns true when the final MV texture holds this frame's vectors.
 inline bool RunFill(reshade::api::command_list* cmd_list) {
   using namespace internal;
