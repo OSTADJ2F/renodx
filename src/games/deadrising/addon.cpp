@@ -1213,7 +1213,7 @@ void OnPresent(reshade::api::command_queue* queue,
   deadrising_upscale::ReleaseInactiveUpscalers(upscale_mode);
   // Motion vectors run while an upscaler is active or the debug view is shown. Setting values load without a change callback, so the switch is applied here.
   static bool applied_motion_vectors = false;
-  const bool wanted_motion_vectors = upscale_mode != 0 || mv_view != 0.f;
+  const bool wanted_motion_vectors = upscale_mode != 0 || mv_view != 0.f || shader_injection.custom_motion_blur_active != 0.f;
   if (std::exchange(applied_motion_vectors, wanted_motion_vectors) != wanted_motion_vectors) {
     deadrising_mv::SetEnabled(wanted_motion_vectors);
   }
