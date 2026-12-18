@@ -754,6 +754,13 @@ inline void NotifyMultisampledScene(uint32_t samples) {
   internal::LogOnce(internal::OneShot::kMsaa, "MSAA scene target ({} samples) detected: motion vector capture disabled until restart", samples);
 }
 
+// The scene targets are single-sampled again (the mod forced the engine's MSAA count to 1 and they were rebuilt): capture may resume.
+inline void ClearMultisampledScene() {
+  if (!internal::msaa_disabled.exchange(false)) return;
+  internal::UpdateCaptureActive();
+  reshade::log::message(reshade::log::level::info, "deadrising: mv single-sample scene target created after MSAA was forced off: motion vector capture re-enabled");
+}
+
 // Only draw buffers mapped while a material VS is bound are recorded; the VS is bound before the engine maps the buffer for its draw.
 inline void OnMapBufferRegion(reshade::api::device*, reshade::api::resource resource, uint64_t, uint64_t, reshade::api::map_access, void** data) {
   if (!internal::capture_active.load(std::memory_order_relaxed) || resource.handle == 0 || data == nullptr || *data == nullptr) return;

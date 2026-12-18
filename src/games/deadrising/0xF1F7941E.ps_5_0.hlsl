@@ -235,7 +235,10 @@ void main(
     float2 v2: TEXCOORD0,
     float2 w2: TEXCOORD1,
     out float4 o0: SV_Target0) {
-  if (CUSTOM_FXAA_MODE == 0.f) {
+  if (CUSTOM_FXAA_SKIP != 0.f) {
+    // An upscaler is working: the pass still has to write its render target, so copy the input through unchanged.
+    o0 = float4(XfFXAATex.SampleLevel(FXAASampler_s, v2, 0.0).xyz, 1.0f);
+  } else if (CUSTOM_FXAA_MODE == 0.f) {
     o0 = float4(FxaaPixelShader(v2, FXAASampler_s, XfFXAATex, fxaaPixelSize), 1.0f);
   } else {
     o0 = float4(FxaaQuality(v2, FXAASampler_s, XfFXAATex, fxaaPixelSize), 1.0f);

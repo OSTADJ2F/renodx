@@ -48,8 +48,7 @@ namespace ui = deadrising_ui;
 namespace settings_ui = renodx::utils::settings;
 
 ShaderInjectData shader_injection;
-float bloom_radius = 1.25f;
-float mv_view = 0.f;
+float bloom_radius = 0.875f;
 float motion_blur_object = 1.f;
 float motion_blur_camera = 0.f;
 float motion_blur_exposure_seconds = 0.5f / 60.f;
@@ -103,7 +102,7 @@ bool OnSceneCopyDraw(reshade::api::command_list* cmd_list) {
 }
 
 void OnFinalCopyDrawn(reshade::api::command_list* cmd_list) {
-  deadrising_mv::OnFinalCopyDrawn(cmd_list, static_cast<uint32_t>(mv_view));
+  deadrising_mv::OnFinalCopyDrawn(cmd_list, 0u);
 }
 
 #include "./mv/mv_vs_shaders.h"
@@ -138,7 +137,19 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x2100D21C),  // XfWater OceanRefractPS (RGBI floor, HDR scattering)
     CustomShaderEntry(0x280B2176),  // XfWater OceanBackFacePS (HDR scattering)
     CustomShaderEntry(0xC968475B),  // XfWater UnderWaterPS (HDR scattering)
-    CustomShaderEntry(0xF1F7941E),  // XfFilter FXAA
+    {0xF1F7941E, []() {
+       auto shader = renodx::mods::shader::CreateCustomShader(0xF1F7941E, __0xF1F7941E);  // XfFilter FXAA: passes the input through while an upscaler works
+       shader.on_draw = [](reshade::api::command_list*) {
+         static bool logged_skip = false;
+         const bool skip = deadrising_upscale::SizePatchActive();
+         shader_injection.custom_fxaa_skip = skip ? 1.f : 0.f;
+         if (skip && !std::exchange(logged_skip, true)) {
+           reshade::log::message(reshade::log::level::info, "deadrising: FXAA pass (0xF1F7941E) replaced by a passthrough while an upscaler works");
+         }
+         return true;
+       };
+       return shader;
+     }()},
     {0xF45BE8CF, {.crc32 = 0xF45BE8CF, .code = __0xF45BE8CF, .on_draw = &OnBloomCompositeDraw, .on_drawn = &deadrising_bloom_fft::OnDrawn}},  // XfFilter PS_GlareFinal (bloom composite)
     {0x074A7CBC, {.crc32 = 0x074A7CBC, .on_drawn = &OnDepthResolveDrawn}},  // scene depth resolve (r32_float): fills the final motion vectors
     {0xB386E93D, {.crc32 = 0xB386E93D, .on_draw = &OnHudDraw}},  // HUD pixel shader: viewport evidence for the render-size test
@@ -152,7 +163,6 @@ float force_anisotropy = 1.f;
 float shadow_resolution = 1.f;
 float dynamic_quality = 1.f;
 float lens_flares = 0.f;
-float mv_palette_lines = 0.f;
 float texture_sharpness = 1.f;
 float msaa_resolve = 1.f;
 float upscaler = 0.f;
@@ -160,17 +170,15 @@ float upscale_quality = 0.f;
 float upscale_sharpness = 0.5f;
 
 // Section titles, in panel order.
+constexpr const char* UPSCALING_SECTION = "Upscaling";
 constexpr const char* TONE_MAPPING_SECTION = "Tone Mapping";
-constexpr const char* COLOR_GRADING_SECTION = "PRISM Grading";
-constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
 constexpr const char* BLOOM_SECTION = "Bloom";
 constexpr const char* IMAGE_QUALITY_SECTION = "Image Quality";
-constexpr const char* UPSCALING_SECTION = "Upscaling";
-constexpr const char* ADVANCED_SECTION = "Advanced";
 constexpr const char* MOTION_BLUR_SECTION = "Motion Blur";
+constexpr const char* DISPLAY_OUTPUT_SECTION = "Display Output";
 constexpr const char* ABOUT_SECTION = "About";
 
-constexpr std::array<const char*, 9> SECTIONS = {TONE_MAPPING_SECTION, COLOR_GRADING_SECTION, DISPLAY_OUTPUT_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, MOTION_BLUR_SECTION, UPSCALING_SECTION, ADVANCED_SECTION, ABOUT_SECTION};
+constexpr std::array<const char*, 7> SECTIONS = {UPSCALING_SECTION, TONE_MAPPING_SECTION, BLOOM_SECTION, IMAGE_QUALITY_SECTION, MOTION_BLUR_SECTION, DISPLAY_OUTPUT_SECTION, ABOUT_SECTION};
 constexpr const char* UI_CONFIG_SECTION = "renodx-deadrising-ui";
 
 constexpr float UPSCALER_OFF = 0.f;
@@ -185,6 +193,7 @@ inline bool UpscalerWorks() {
 
 // Scaling ratio (screen / render) per Quality label.
 constexpr std::array<float, 5> UPSCALE_RATIOS = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+constexpr std::array<const char*, 5> UPSCALE_QUALITY_NAMES = {"Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"};
 
 // Persists each section's open/closed state in ReShade.ini. Must run from the sticky title's on_draw, before any
 // section is drawn: the first call seeds ImGui's state storage, later calls write changes back.
@@ -198,7 +207,7 @@ void SyncSectionStates(const char* current_setting_label) {
   for (size_t i = 0; i < SECTIONS.size(); i++) {
     const ImGuiID id = ImGui::GetID(SECTIONS[i]);
     if (!seeded) {
-      int open = 0;
+      int open = (SECTIONS[i] == UPSCALING_SECTION ? 1 : 0);  // Upscaling starts open until the user changes it
       reshade::get_config_value(nullptr, UI_CONFIG_SECTION, SECTIONS[i], open);
       storage->SetInt(id, open);
       last_open[i] = open;
@@ -225,74 +234,109 @@ settings_ui::Setting* SectionHeader(const char* section, const char* caption) {
 }
 
 settings_ui::Settings settings = {
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::TEXT,
-        .label = "RenoDX for Dead Rising Made By Ostad Gaming",
-        .tint = ui::TINT_TITLE,
-        .is_sticky = true,
-    },
+    // Title. Also persists the section open/closed state (see SyncSectionStates).
     new settings_ui::Setting{
         .value_type = settings_ui::SettingValueType::CUSTOM,
-        .label = "Ko-fi",
+        .label = "RenoDX for Dead Rising Made By Ostad Gaming",
         .on_draw = []() {
-          SyncSectionStates("Ko-fi");
-          constexpr ImU32 kofi_red = IM_COL32(255, 94, 91, 255);
-          constexpr ImU32 kofi_red_hover = IM_COL32(255, 120, 117, 255);
-          constexpr ImU32 kofi_white = IM_COL32_WHITE;
-          constexpr const char* kofi_text = "Buy Ostad a coffee";
-
-          const float height = ImGui::GetFrameHeight() * 1.4f;
-          const bool clicked = ImGui::InvisibleButton("##kofi", ImVec2(ImGui::GetContentRegionAvail().x, height));
-          const bool hovered = ImGui::IsItemHovered();
-          if (hovered) {
-            ImGui::SetTooltip("Opens ko-fi.com/ostadgaming");
-          }
-
-          const ImVec2 min = ImGui::GetItemRectMin();
-          const ImVec2 max = ImGui::GetItemRectMax();
-          ImDrawList* draw_list = ImGui::GetWindowDrawList();
-          draw_list->AddRectFilled(min, max, hovered ? kofi_red_hover : kofi_red, height * 0.5f);
-
-          // Logo: white cup with a ring handle on the right and a red heart inside the cup.
-          const float logo_size = height * 0.5f;
-          const float logo_gap = logo_size * 0.5f;
-          const ImVec2 text_size = ImGui::CalcTextSize(kofi_text);
-          const float content_width = logo_size + logo_gap + text_size.x;
-          const float logo_x = min.x + ((max.x - min.x) - content_width) * 0.5f;
-          const float center_y = (min.y + max.y) * 0.5f;
-
-          const float cup_right = logo_x + logo_size * 0.75f;
-          draw_list->AddRectFilled({logo_x, center_y - logo_size * 0.4f}, {cup_right, center_y + logo_size * 0.4f}, kofi_white,
-                                   logo_size * 0.12f);
-          draw_list->AddCircle({cup_right, center_y}, logo_size * 0.22f, kofi_white, 16, logo_size * 0.1f);
-          const float heart_x = logo_x + logo_size * 0.375f;
-          const float heart_y = center_y + logo_size * 0.02f;
-          draw_list->AddCircleFilled({heart_x - logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
-          draw_list->AddCircleFilled({heart_x + logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
-          draw_list->AddTriangleFilled({heart_x - logo_size * 0.18f, heart_y - logo_size * 0.01f},
-                                       {heart_x + logo_size * 0.18f, heart_y - logo_size * 0.01f}, {heart_x, heart_y + logo_size * 0.18f},
-                                       kofi_red);
-
-          const ImVec2 text_pos = {logo_x + logo_size + logo_gap, center_y - text_size.y * 0.5f};
-          draw_list->AddText(text_pos, kofi_white, kofi_text);
-
-          if (clicked) {
-            renodx::utils::platform::LaunchURL("https://ko-fi.com/ostadgaming");
-          }
+          SyncSectionStates("RenoDX for Dead Rising Made By Ostad Gaming");
+          ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0x54, 0xB4, 0xCC, 255));
+          ImGui::TextUnformatted("RenoDX for Dead Rising");
+          ImGui::PopStyleColor();
+          ImGui::SameLine();
+          ImGui::PushStyleColor(ImGuiCol_Text, ui::WithAlpha(ui::OFF_WHITE, 0.55f));
+          ImGui::TextUnformatted("by Ostad Gaming");
+          ImGui::PopStyleColor();
+          ImGui::Spacing();
           return false;
         },
         .is_sticky = true,
     },
+
+    // Upscaling
+    SectionHeader(UPSCALING_SECTION, "Renders the 3D scene at a lower resolution and rebuilds it at full size. Faster, with a sharper result than a plain resolution drop."),
     new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::BUTTON,
-        .label = "Reset All",
-        .tooltip = "Restores every setting in this panel to its default value.",
-        .tint = ui::TINT_RESET,
-        .on_change = []() { settings_ui::ResetSettings(); },
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "##Upscaler status",
+        .section = UPSCALING_SECTION,
+        .on_draw = []() {
+          std::string reason;
+          const bool is_dlss = upscaler == UPSCALER_DLSS_CHOICE;
+          if (upscaler == UPSCALER_OFF) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::WithAlpha(ui::OFF_WHITE, 0.55f));
+            ImGui::TextUnformatted("Off: native rendering");
+            ImGui::PopStyleColor();
+          } else if (!UpscalerWorks()) {
+            if (is_dlss) {
+              deadrising_upscale::DlssAvailable(&reason);
+            } else {
+              deadrising_upscale::Fsr2Available(&reason);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 115, 90, 255));
+            ImGui::TextWrapped("%s unavailable: %s", is_dlss ? "DLSS" : "FSR 2.2.1", reason.c_str());
+            ImGui::PopStyleColor();
+          } else {
+            const auto screen = deadrising_upscale::CurrentScreenSize();
+            const auto render = deadrising_upscale::CurrentRenderSize();
+            const char* quality = UPSCALE_QUALITY_NAMES[std::clamp(static_cast<size_t>(upscale_quality), size_t{0}, UPSCALE_QUALITY_NAMES.size() - 1)];
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(110, 220, 130, 255));
+            if (render.width == screen.width && render.height == screen.height) {
+              ImGui::TextWrapped("%s \xC2\xB7 %s \xC2\xB7 %u\xC3\x97%u", is_dlss ? "DLSS" : "FSR 2.2.1", quality, screen.width, screen.height);
+            } else {
+              ImGui::TextWrapped("%s \xC2\xB7 %s \xC2\xB7 %u\xC3\x97%u upscaled to %u\xC3\x97%u", is_dlss ? "DLSS" : "FSR 2.2.1", quality, render.width,
+                                 render.height, screen.width, screen.height);
+            }
+            ImGui::PopStyleColor();
+          }
+          ImGui::Spacing();
+          return false;
+        },
+    },
+    new settings_ui::Setting{
+        .key = "Upscaler",
+        .binding = &upscaler,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Upscaler",
+        .section = UPSCALING_SECTION,
+        .tooltip = "Chooses how the game is upscaled. DLSS needs an NVIDIA RTX graphics card and nvngx_dlss.dll next to the game executable. "
+                   "FSR 2.2.1 works on any graphics card. If the chosen upscaler cannot run, the reason is shown above and the picture is not scaled.\n"
+                   "Default: Off",
+        .labels = {"Off", "DLSS", "FSR 2.2.1"},
+    },
+    new settings_ui::Setting{
+        .key = "UpscaleQuality",
+        .binding = &upscale_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Quality",
+        .section = UPSCALING_SECTION,
+        .tooltip = "How much lower the 3D scene is rendered before upscaling. Higher numbers run faster but look softer. "
+                   "Native AA keeps full resolution and only adds the upscaler's anti-aliasing.\n"
+                   "Default: Native AA",
+        .labels = {"Native AA (1.0x)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2.0x)", "Ultra Performance (3.0x)"},
+        .is_enabled = UpscalerWorks,
+    },
+    new settings_ui::Setting{
+        .key = "UpscaleSharpness",
+        .binding = &upscale_sharpness,
+        .default_value = 0.5f,
+        .can_reset = true,
+        .label = "FSR Sharpness",
+        .section = UPSCALING_SECTION,
+        .tooltip = "Sharpening applied after FSR upscaling. DLSS does not use this setting.\n"
+                   "Default: 0.50",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return upscaler == UPSCALER_FSR_CHOICE && UpscalerWorks(); },
+        .is_visible = []() { return upscaler != UPSCALER_DLSS_CHOICE; },
     },
 
     // Tone Mapping
-    SectionHeader(TONE_MAPPING_SECTION, "Display range and brightness."),
+    SectionHeader(TONE_MAPPING_SECTION, "HDR brightness and how the game's colors are mapped to your display."),
     new settings_ui::Setting{
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
@@ -301,7 +345,8 @@ settings_ui::Settings settings = {
         .can_reset = true,
         .label = "Tone Mapper",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Sets the tone mapper type. Vanilla keeps the game's own tone mapping; the Gamma setting still applies.",
+        .tooltip = "Vanilla keeps the game's original look. PRISM converts the picture to HDR and uses the brightness settings below.\n"
+                   "Default: PRISM",
         .labels = {"Vanilla", "PRISM"},
         .parse = [](float value) {
           return value == 0.f ? 0.f : 5.f;  // PRISM is shader value 5; old saved indices 1-4 map to PRISM
@@ -314,7 +359,8 @@ settings_ui::Settings settings = {
         .can_reset = true,
         .label = "Peak Brightness",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Sets the value of peak white in nits.",
+        .tooltip = "The brightest white your display can show, in nits. Set automatically from Windows' HDR information.\n"
+                   "Default: your display's peak brightness",
         .min = 48.f,
         .max = 4000.f,
         .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
@@ -325,7 +371,8 @@ settings_ui::Settings settings = {
         .default_value = 203.f,
         .label = "Game Brightness",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Sets the value of 100% white in nits.",
+        .tooltip = "How bright the game's white is, in nits. Raise it for a brighter overall picture.\n"
+                   "Default: 203",
         .min = 48.f,
         .max = 500.f,
         .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
@@ -334,9 +381,10 @@ settings_ui::Settings settings = {
         .key = "ToneMapUINits",
         .binding = &shader_injection.graphics_white_nits,
         .default_value = 203.f,
-        .label = "UI Brightness",
+        .label = "Interface Brightness",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Sets the brightness of UI and HUD elements in nits.",
+        .tooltip = "How bright menus and the on-screen HUD are, in nits.\n"
+                   "Default: 203",
         .min = 48.f,
         .max = 500.f,
         .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
@@ -348,201 +396,158 @@ settings_ui::Settings settings = {
         .default_value = 1.f,
         .label = "Gamma",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Xbox 360 applies the console's darker display gamma (about 2.5 vs 2.2) with deeper near-black.",
+        .tooltip = "PC uses the standard gamma of 2.2. Xbox 360 uses the console's darker gamma of about 2.5, with deeper blacks.\n"
+                   "Default: Xbox 360",
         .labels = {"PC", "Xbox 360"},
     },
 
-    // Color Grading
-    SectionHeader(COLOR_GRADING_SECTION, "Exposure, shoulder, contrast and color."),
+    // Bloom
+    SectionHeader(BLOOM_SECTION, "The soft glow around bright lights."),
     new settings_ui::Setting{
-        .key = "PrismExposure",
-        .binding = &shader_injection.prism_exposure,
-        .default_value = 0.f,
-        .label = "Exposure (stops)",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Scene exposure in stops; the input is multiplied by 2^value.",
-        .min = -10.f,
-        .max = 10.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .key = "BloomMode",
+        .binding = &shader_injection.custom_bloom_type,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 2.f,
+        .can_reset = true,
+        .label = "Bloom Mode",
+        .section = BLOOM_SECTION,
+        .tooltip = "Game uses the game's own bloom. Vanilla+ keeps the same glow without washed-out highlights. "
+                   "FFT replaces the bloom, star and ghost lens flares with a realistic camera-style glare.\n"
+                   "Default: FFT",
+        .labels = {"Game", "Vanilla+", "FFT"},
     },
     new settings_ui::Setting{
-        .key = "PrismShoulder",
-        .binding = &shader_injection.prism_shoulder,
+        .key = "BloomStrength",
+        .binding = &shader_injection.custom_bloom_strength,
+        .default_value = 75.f,
+        .label = "Bloom Strength",
+        .section = BLOOM_SECTION,
+        .tooltip = "How strong the glow is.\n"
+                   "Default: 75",
+        .parse = [](float value) { return 0.2f * (value / 100.f) * (value / 100.f); },
+        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
+    },
+    new settings_ui::Setting{
+        .key = "BloomRadius",
+        .binding = &bloom_radius,
+        .default_value = 25.f,
+        .label = "Bloom Radius",
+        .section = BLOOM_SECTION,
+        .tooltip = "How far the glow spreads around bright lights.\n"
+                   "Default: 25",
+        .parse = [](float value) { return 0.5f + value * 0.015f; },
+        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
+    },
+
+    // Image Quality
+    SectionHeader(IMAGE_QUALITY_SECTION, "Texture, shadow and anti-aliasing quality. Hover a setting for details."),
+    new settings_ui::Setting{
+        .key = "ForceAnisotropy",
+        .binding = &force_anisotropy,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Anisotropic Filtering",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Keeps textures sharp on surfaces seen at a steep angle, such as roads and floors. Needs a game restart.\n"
+                   "Default: 16x",
+        .labels = {"Game (3x)", "16x"},
+    },
+    new settings_ui::Setting{
+        .key = "TextureSharpness",
+        .binding = &texture_sharpness,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Texture Sharpness",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Keeps textures sharper at a distance. Higher settings can add a little shimmer. Needs a game restart.\n"
+                   "Default: Sharp",
+        .labels = {"Game", "Sharp", "Sharper"},
+    },
+    new settings_ui::Setting{
+        .key = "ShadowResolution",
+        .binding = &shadow_resolution,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shadow Resolution",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Detail of the game's shadows. Game uses the in-game Shadow Quality option. 4096 and 8192 replace it whenever shadows are on. "
+                   "8192 uses much more video memory.\n"
+                   "Default: 4096",
+        .labels = {"Game", "4096", "8192"},
+    },
+    new settings_ui::Setting{
+        .key = "ShadowFiltering",
+        .binding = &shader_injection.custom_shadow_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Shadow Softness",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Smooths the edges of shadows. Soft uses the game's wider filter everywhere. Softer is smoother still.\n"
+                   "Default: Soft",
+        .labels = {"Game", "Soft", "Softer"},
+    },
+    new settings_ui::Setting{
+        .key = "DynamicQuality",
+        .binding = &dynamic_quality,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Dynamic Quality",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "The game normally lowers bloom and distant detail when the frame rate drops. Always Full keeps full quality.\n"
+                   "Default: Always Full",
+        .labels = {"Game", "Always Full"},
+    },
+    new settings_ui::Setting{
+        .key = "LensFlares",
+        .binding = &lens_flares,
         .value_type = settings_ui::SettingValueType::INTEGER,
         .default_value = 0.f,
-        .label = "Prism shoulder",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Highlight shoulder type.",
-        .labels = {"C∞ Reinhard-based", "C∞ rolloff"},
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .can_reset = true,
+        .label = "Lens Flares",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Star + Ghost turns on the game's star and ghost lens flares in scenes where they are normally off.\n"
+                   "Default: Game",
+        .labels = {"Game", "Star + Ghost"},
     },
     new settings_ui::Setting{
-        .key = "PrismCompression",
-        .binding = &shader_injection.prism_compression,
-        .default_value = 5.f,
-        .label = "Compression",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Rolloff compression strength (rolloff shoulder only).",
-        .min = 1.f,
-        .max = 5.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f && shader_injection.prism_shoulder == 1.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismWhiteClip",
-        .binding = &shader_injection.prism_white_clip,
-        .default_value = 100.f,
-        .label = "White clip",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "White clip strength.",
-        .min = 1.f,
-        .max = 100.f,
-        .format = "%.0f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismContrastMode",
-        .binding = &shader_injection.prism_contrast_mode,
+        .key = "FXAAMode",
+        .binding = &shader_injection.custom_fxaa_mode,
         .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Contrast mode",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Contrast function.",
-        .labels = {"Pow", "Anchored"},
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismSaturation",
-        .binding = &shader_injection.prism_saturation,
         .default_value = 1.f,
-        .label = "Saturation",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Overall color intensity.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .can_reset = true,
+        .label = "FXAA",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Edge smoothing used when the game's anti-aliasing option is set to FXAA. Improved searches further along edges for a cleaner result.\n"
+                   "Default: Improved",
+        .labels = {"Game", "Improved"},
     },
     new settings_ui::Setting{
-        .key = "PrismHighlightSaturation",
-        .binding = &shader_injection.prism_highlight_saturation,
+        .key = "MSAAResolve",
+        .binding = &msaa_resolve,
+        .value_type = settings_ui::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "Highlight sat.",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Color intensity in highlights.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .can_reset = true,
+        .label = "MSAA Resolve",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Edge smoothing used when the game's anti-aliasing option is set to MSAA. HDR-Aware stops very bright highlights from showing jagged edges.\n"
+                   "Default: HDR-Aware",
+        .labels = {"Game", "HDR-Aware"},
     },
     new settings_ui::Setting{
-        .key = "PrismBlowout",
-        .binding = &shader_injection.prism_blowout,
-        .default_value = 0.f,
-        .label = "Blowout / dechroma",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Highlight desaturation from overexposure.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismHighlightIntensity",
-        .binding = &shader_injection.prism_highlight_intensity,
+        .key = "AlphaToCoverage",
+        .binding = &shader_injection.custom_alpha_coverage,
+        .value_type = settings_ui::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "Highlight intensity",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Brightness of highlights.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismHighlightDefinition",
-        .binding = &shader_injection.prism_highlight_definition,
-        .default_value = 1.f,
-        .label = "Highlight definition",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Detail and separation within highlights.",
-        .min = 0.f,
-        .max = 2.5f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismContrast",
-        .binding = &shader_injection.prism_contrast,
-        .default_value = 1.075f,
-        .label = "Contrast",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Separation between dark and bright areas.",
-        .min = 0.f,
-        .max = 2.5f,
-        .format = "%.3f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismShadowSoftness",
-        .binding = &shader_injection.prism_shadow_softness,
-        .default_value = 1.f,
-        .label = "Shadow softness",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Softness of the shadow roll-off.",
-        .min = 0.f,
-        .max = 2.5f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismShadowBrightness",
-        .binding = &shader_injection.prism_shadow_brightness,
-        .default_value = 1.f,
-        .label = "Shadow brightness",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Brightness of shadows.",
-        .min = 0.f,
-        .max = 2.f,
-        .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismDeepShadow",
-        .binding = &shader_injection.prism_deep_shadow,
-        .default_value = 0.f,
-        .label = "Deep shadow",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Lift or deepening of the darkest tones.",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.3f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismAnchorIn",
-        .binding = &shader_injection.prism_anchor_in,
-        .default_value = 0.18f,
-        .label = "Anchor in",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Input mid-gray anchor.",
-        .min = 0.01f,
-        .max = 1.f,
-        .format = "%.3f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new settings_ui::Setting{
-        .key = "PrismAnchorOut",
-        .binding = &shader_injection.prism_anchor_out,
-        .default_value = 0.18f,
-        .label = "Anchor out",
-        .section = COLOR_GRADING_SECTION,
-        .tooltip = "Output mid-gray anchor.",
-        .min = 0.01f,
-        .max = 1.f,
-        .format = "%.3f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .can_reset = true,
+        .label = "Alpha To Coverage",
+        .section = IMAGE_QUALITY_SECTION,
+        .tooltip = "Smooths the edges of cut-out surfaces such as fences and foliage. Only applies when the game's anti-aliasing option is set to MSAA.\n"
+                   "Default: Smooth",
+        .labels = {"Game", "Smooth"},
     },
 
     // Motion Blur
@@ -621,290 +626,21 @@ settings_ui::Settings settings = {
     },
 
     // Display Output
-    SectionHeader(DISPLAY_OUTPUT_SECTION, "Output color space."),
+    SectionHeader(DISPLAY_OUTPUT_SECTION, "Color space of the picture sent to your display."),
     new settings_ui::Setting{
         .key = "SwapChainCustomColorSpace",
         .binding = &shader_injection.swap_chain_custom_color_space,
         .value_type = settings_ui::SettingValueType::INTEGER,
         .default_value = 0.f,
-        .label = "Custom Color Space",
+        .label = "Color Space",
         .section = DISPLAY_OUTPUT_SECTION,
-        .tooltip = "Selects output color space"
-                   "\nOff for no conversion (BT.709 D65)."
-                   "\nJPN Modern for BT.709 D93."
-                   "\nUS CRT for BT.601 (NTSC-U)."
-                   "\nJPN CRT for BT.601 ARIB-TR-B9 D93 (NTSC-J)."
+        .tooltip = "Matches the colors of an older display type."
+                   "\nOff: standard colors (BT.709, D65 white)."
+                   "\nJPN Modern: BT.709 with the warmer D93 white used in Japan."
+                   "\nUS CRT: NTSC-U television (BT.601)."
+                   "\nJPN CRT: NTSC-J television (BT.601 with D93 white)."
                    "\nDefault: Off",
-        .labels = {
-            "Off",
-            "JPN Modern",
-            "US CRT",
-            "JPN CRT",
-        },
-    },
-
-    // Bloom
-    SectionHeader(BLOOM_SECTION, "Glow around bright lights."),
-    new settings_ui::Setting{
-        .key = "BloomMode",
-        .binding = &shader_injection.custom_bloom_type,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Bloom Mode",
-        .section = BLOOM_SECTION,
-        .tooltip = "Game is the game's bloom. Vanilla+ adds the game's bloom in linear light: same glow, no washed-out highlights. FFT convolves the scene with a large glare kernel on the GPU in linear light "
-                   "and replaces the game's bloom, star and ghost lens flares."
-                   "\nDefault: Vanilla+",
-        .labels = {"Game", "Vanilla+", "FFT"},
-    },
-    new settings_ui::Setting{
-        .key = "BloomStrength",
-        .binding = &shader_injection.custom_bloom_strength,
-        .default_value = 50.f,
-        .label = "Strength",
-        .section = BLOOM_SECTION,
-        .tooltip = "How much glow is blended into the image. Default: 50.",
-        .parse = [](float value) { return 0.2f * (value / 100.f) * (value / 100.f); },
-        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
-    },
-    new settings_ui::Setting{
-        .key = "BloomRadius",
-        .binding = &bloom_radius,
-        .default_value = 50.f,
-        .label = "Radius",
-        .section = BLOOM_SECTION,
-        .tooltip = "Width of the glow. Default: 50.",
-        .parse = [](float value) { return 0.5f + value * 0.015f; },
-        .is_visible = []() { return shader_injection.custom_bloom_type == 2.f; },
-    },
-
-    // Image Quality
-    SectionHeader(IMAGE_QUALITY_SECTION, "Filtering and anti-aliasing."),
-    new settings_ui::Setting{
-        .key = "ForceAnisotropy",
-        .binding = &force_anisotropy,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Anisotropic Filtering",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Forces 16x anisotropic filtering on the game's wrapping material samplers. "
-                   "Applies after a game restart (samplers are created at load)."
-                   "\nDefault: 16x",
-        .labels = {"Game (3x)", "16x"},
-    },
-    new settings_ui::Setting{
-        .key = "TextureSharpness",
-        .binding = &texture_sharpness,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Texture Sharpness",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Mip LOD bias on the game's wrapping material samplers: negative values keep textures sharper at a distance "
-                   "(Sharp -0.5, Sharper -1.0), at the cost of some shimmer. "
-                   "Applies after a game restart (samplers are created at load)."
-                   "\nDefault: Sharp",
-        .labels = {"Game", "Sharp", "Sharper"},
-    },
-    new settings_ui::Setting{
-        .key = "ShadowResolution",
-        .binding = &shadow_resolution,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Shadow Resolution",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Size of each of the three shadow map cascades. Game keeps the size of the in-game Shadow Quality option; "
-                   "4096 and 8192 replace it for every quality level above Off. 8192 uses much more video memory."
-                   "\nDefault: 4096",
-        .labels = {"Game", "4096", "8192"},
-    },
-    new settings_ui::Setting{
-        .key = "DynamicQuality",
-        .binding = &dynamic_quality,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Dynamic Quality",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "The game lowers bloom and distant-detail quality when frame time rises. "
-                   "Always Full disables that controller and keeps full quality. Applies live."
-                   "\nDefault: Always Full",
-        .labels = {"Game", "Always Full"},
-    },
-    new settings_ui::Setting{
-        .key = "LensFlares",
-        .binding = &lens_flares,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "Lens Flares",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Star + Ghost enables the game's star and ghost lens flare passes even where the scene data turns them off. "
-                   "Applies live."
-                   "\nDefault: Game",
-        .labels = {"Game", "Star + Ghost"},
-    },
-    new settings_ui::Setting{
-        .key = "FXAAMode",
-        .binding = &shader_injection.custom_fxaa_mode,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "FXAA",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Applies when the game's anti-aliasing option is set to FXAA.\n"
-                   "Improved uses a longer edge search and subpixel blending.\n"
-                   "Default: Improved",
-        .labels = {"Game", "Improved"},
-    },
-    new settings_ui::Setting{
-        .key = "MSAAResolve",
-        .binding = &msaa_resolve,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "MSAA Resolve",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Applies when the game's anti-aliasing option is set to MSAA.\n"
-                   "HDR-Aware weights each sample by its brightness so bright highlights do not alias on edges.\n"
-                   "Default: HDR-Aware",
-        .labels = {"Game", "HDR-Aware"},
-    },
-    new settings_ui::Setting{
-        .key = "ShadowFiltering",
-        .binding = &shader_injection.custom_shadow_quality,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Shadow Filtering",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Filtering of the shadow maps on receivers.\n"
-                   "Soft uses the game's wider 4x4-tap filter everywhere. Softer widens it to 6x6 taps.\n"
-                   "Default: Soft",
-        .labels = {"Game", "Soft", "Softer"},
-    },
-    new settings_ui::Setting{
-        .key = "AlphaToCoverage",
-        .binding = &shader_injection.custom_alpha_coverage,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .can_reset = true,
-        .label = "Alpha To Coverage",
-        .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "MSAA only",
-        .labels = {"Game", "Smooth"},
-    },
-
-    // Upscaling
-    SectionHeader(UPSCALING_SECTION, "Renders the 3D scene at a lower resolution and upscales it."),
-    new settings_ui::Setting{
-        .key = "Upscaler",
-        .binding = &upscaler,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "Upscaler",
-        .section = UPSCALING_SECTION,
-        .tooltip = "DLSS needs an NVIDIA RTX GPU, nvngx_dlss.dll next to the game executable. FSR 2.2.1 runs on any GPU with Direct3D 11 feature level 11_0. Motion vectors turn on automatically while an upscaler is selected. If it cannot run, the reason is shown below and the picture stays unscaled.\n"
-                   "Default: Off",
-        .labels = {"Off", "DLSS", "FSR 2.2.1"},
-    },
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::CUSTOM,
-        .label = "##Upscaler status",
-        .section = UPSCALING_SECTION,
-        .on_draw = []() {
-          std::string reason;
-          if (upscaler == UPSCALER_DLSS_CHOICE && !deadrising_upscale::DlssAvailable(&reason)) {
-            ImGui::TextColored(ImVec4(1.f, 0.45f, 0.35f, 1.f), "DLSS unavailable: %s", reason.c_str());
-          } else if (upscaler == UPSCALER_FSR_CHOICE && !deadrising_upscale::Fsr2Available(&reason)) {
-            ImGui::TextColored(ImVec4(1.f, 0.45f, 0.35f, 1.f), "FSR 2.2.1 unavailable: %s", reason.c_str());
-          }
-          return false;
-        },
-        .is_visible = []() { return upscaler != UPSCALER_OFF; },
-    },
-    new settings_ui::Setting{
-        .key = "UpscaleQuality",
-        .binding = &upscale_quality,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "Quality",
-        .section = UPSCALING_SECTION,
-        .tooltip = "Render resolution as a fraction of the screen (ratio = screen / render).\n"
-                   "Native AA renders at full resolution.\n"
-                   "Default: Native AA",
-        .labels = {"Native AA (1.0x)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2.0x)", "Ultra Performance (3.0x)"},
-        .is_enabled = UpscalerWorks,
-        .is_visible = []() { return upscaler != UPSCALER_OFF; },
-    },
-    new settings_ui::Setting{
-        .key = "UpscaleSharpness",
-        .binding = &upscale_sharpness,
-        .default_value = 0.5f,
-        .can_reset = true,
-        .label = "Sharpness",
-        .section = UPSCALING_SECTION,
-        .tooltip = "Sharpening strength (RCAS) of the FSR upscaler. DLSS has no sharpening.\n"
-                   "Default: 0.5",
-        .min = 0.f,
-        .max = 1.f,
-        .format = "%.2f",
-        .is_enabled = UpscalerWorks,
-        .is_visible = []() { return upscaler == UPSCALER_FSR_CHOICE; },
-    },
-
-    // Advanced
-    SectionHeader(ADVANCED_SECTION, "Diagnostics."),
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::BUTTON,
-        .label = "Log motion data",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Writes motion capture statistics for the next 600 presents (about 10 s) to re\\velocity\\runtime\\mvcap.txt. Diagnostic only.",
-        .on_change = []() { deadrising_mv::Arm(); },
-    },
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::BUTTON,
-        .label = "Capture MV pairs",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Needs an upscaler or Motion Vectors View active. Starts 1.5 s after the click (close the overlay and act): captures 4 frame pairs 0.75 s apart to re\\velocity\\runtime\\pair<k>_*.bin and pair<k>.json for validate_mv.py.",
-        .on_change = []() { deadrising_mv::RequestPairCapture(); },
-    },
-    new settings_ui::Setting{
-        .key = "MvView",
-        .binding = &mv_view,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Motion Vectors View",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Shows the final motion vectors instead of the picture (drawn at the final copy). Motion vectors are captured while this view is not Off.\n"
-                   "Vectors: red and green are the motion (0.01 of the screen is full scale, mid grey is still), blue is its length.\n"
-                   "Magnitude: grey, 2 pixels of motion is white.",
-        .labels = {"Off", "Vectors", "Magnitude"},
-    },
-    new settings_ui::Setting{
-        .key = "MvPaletteLines",
-        .binding = &mv_palette_lines,
-        .value_type = settings_ui::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Log palette lines",
-        .section = ADVANCED_SECTION,
-        .tooltip = "Adds a line per moving constant-palette object to the motion log. Off keeps the log from skewing timing.",
-        .labels = {"Off", "On"},
-        .on_change_value = [](float, float current) { deadrising_mv::SetPaletteLines(current == 1.f); },
-    },
-    new settings_ui::Setting{
-        .value_type = settings_ui::SettingValueType::CUSTOM,
-        .label = "Motion capture counters",
-        .section = ADVANCED_SECTION,
-        .on_draw = []() {
-          ImGui::TextUnformatted(std::format("Node setups last frame: {}  Material draws last frame: {}",
-                                             deadrising_mv::NodeSetupsLastFrame(), deadrising_mv::MaterialDrawsLastFrame()).c_str());
-          return false;
-        },
+        .labels = {"Off", "JPN Modern", "US CRT", "JPN CRT"},
     },
 
     // About
@@ -915,6 +651,57 @@ settings_ui::Settings settings = {
         .section = ABOUT_SECTION,
     },
     new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::CUSTOM,
+        .label = "Ko-fi",
+        .section = ABOUT_SECTION,
+        .on_draw = []() {
+          constexpr ImU32 kofi_red = IM_COL32(255, 94, 91, 255);
+          constexpr ImU32 kofi_red_hover = IM_COL32(255, 120, 117, 255);
+          constexpr ImU32 kofi_white = IM_COL32_WHITE;
+          constexpr const char* kofi_text = "Buy Ostad a coffee";
+
+          const float height = ImGui::GetFrameHeight() * 1.4f;
+          const bool clicked = ImGui::InvisibleButton("##kofi", ImVec2(ImGui::GetContentRegionAvail().x, height));
+          const bool hovered = ImGui::IsItemHovered();
+          if (hovered) {
+            ImGui::SetTooltip("Opens ko-fi.com/ostadgaming");
+          }
+
+          const ImVec2 min = ImGui::GetItemRectMin();
+          const ImVec2 max = ImGui::GetItemRectMax();
+          ImDrawList* draw_list = ImGui::GetWindowDrawList();
+          draw_list->AddRectFilled(min, max, hovered ? kofi_red_hover : kofi_red, height * 0.5f);
+
+          // Logo: white cup with a ring handle on the right and a red heart inside the cup.
+          const float logo_size = height * 0.5f;
+          const float logo_gap = logo_size * 0.5f;
+          const ImVec2 text_size = ImGui::CalcTextSize(kofi_text);
+          const float content_width = logo_size + logo_gap + text_size.x;
+          const float logo_x = min.x + ((max.x - min.x) - content_width) * 0.5f;
+          const float center_y = (min.y + max.y) * 0.5f;
+
+          const float cup_right = logo_x + logo_size * 0.75f;
+          draw_list->AddRectFilled({logo_x, center_y - logo_size * 0.4f}, {cup_right, center_y + logo_size * 0.4f}, kofi_white,
+                                   logo_size * 0.12f);
+          draw_list->AddCircle({cup_right, center_y}, logo_size * 0.22f, kofi_white, 16, logo_size * 0.1f);
+          const float heart_x = logo_x + logo_size * 0.375f;
+          const float heart_y = center_y + logo_size * 0.02f;
+          draw_list->AddCircleFilled({heart_x - logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddCircleFilled({heart_x + logo_size * 0.09f, heart_y - logo_size * 0.05f}, logo_size * 0.1f, kofi_red, 12);
+          draw_list->AddTriangleFilled({heart_x - logo_size * 0.18f, heart_y - logo_size * 0.01f},
+                                       {heart_x + logo_size * 0.18f, heart_y - logo_size * 0.01f}, {heart_x, heart_y + logo_size * 0.18f},
+                                       kofi_red);
+
+          const ImVec2 text_pos = {logo_x + logo_size + logo_gap, center_y - text_size.y * 0.5f};
+          draw_list->AddText(text_pos, kofi_white, kofi_text);
+
+          if (clicked) {
+            renodx::utils::platform::LaunchURL("https://ko-fi.com/ostadgaming");
+          }
+          return false;
+        },
+    },
+    new settings_ui::Setting{
         .value_type = settings_ui::SettingValueType::BUTTON,
         .label = "RenoDX Discord",
         .section = ABOUT_SECTION,
@@ -922,28 +709,20 @@ settings_ui::Settings settings = {
         .tint = ui::TINT_LINK,
         .on_change = []() { renodx::utils::platform::LaunchURL("https://discord.gg/f26DgNxcx"); },
     },
+    new settings_ui::Setting{
+        .value_type = settings_ui::SettingValueType::BUTTON,
+        .label = "Reset All",
+        .section = ABOUT_SECTION,
+        .tooltip = "Restores every setting in this panel to its default value.",
+        .tint = ui::TINT_RESET,
+        .on_change = []() { settings_ui::ResetSettings(); },
+    },
 };
 
 void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
-  renodx::utils::settings::UpdateSetting("PrismShoulder", 0.f);
-  renodx::utils::settings::UpdateSetting("PrismContrastMode", 0.f);
-  renodx::utils::settings::UpdateSetting("PrismCompression", 5.f);
-  renodx::utils::settings::UpdateSetting("PrismWhiteClip", 100.f);
-  renodx::utils::settings::UpdateSetting("PrismExposure", 0.f);
-  renodx::utils::settings::UpdateSetting("PrismSaturation", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismHighlightSaturation", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismBlowout", 0.f);
-  renodx::utils::settings::UpdateSetting("PrismHighlightIntensity", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismHighlightDefinition", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismContrast", 1.075f);
-  renodx::utils::settings::UpdateSetting("PrismShadowSoftness", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismShadowBrightness", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismDeepShadow", 0.f);
-  renodx::utils::settings::UpdateSetting("PrismAnchorIn", 0.18f);
-  renodx::utils::settings::UpdateSetting("PrismAnchorOut", 0.18f);
   renodx::utils::settings::UpdateSetting("GammaMode", 0.f);
   renodx::utils::settings::UpdateSetting("SwapChainCustomColorSpace", 0.f);
   renodx::utils::settings::UpdateSetting("ForceAnisotropy", 0.f);
@@ -1131,6 +910,9 @@ bool OnCreateResource(reshade::api::device* device,
   if (desc.type == reshade::api::resource_type::texture_2d && is_scene_format && desc.texture.samples > 1u
       && (desc.usage & reshade::api::resource_usage::render_target) != 0) {
     deadrising_mv::NotifyMultisampledScene(desc.texture.samples);
+  } else if (desc.type == reshade::api::resource_type::texture_2d && is_scene_format && desc.texture.samples == 1u
+             && (desc.usage & reshade::api::resource_usage::render_target) != 0 && deadrising_exe_patches::msaa_forced.load(std::memory_order_relaxed)) {
+    deadrising_mv::ClearMultisampledScene();
   }
   if (msaa_resolve != 1.f || device->get_api() != reshade::api::device_api::d3d11) return false;
   if (desc.type != reshade::api::resource_type::texture_2d) return false;
@@ -1211,9 +993,9 @@ void OnPresent(reshade::api::command_queue* queue,
   const uint32_t upscale_mode = (UpscalerWorks() ? static_cast<uint32_t>(upscaler) : 0u);  // 0 off, 1 DLSS, 2 FSR 2.2.1: the setting values match deadrising_upscale::internal::UPSCALER_*
   deadrising_upscale::internal::upscale_sharpness_value.store(upscale_sharpness, std::memory_order_relaxed);
   deadrising_upscale::ReleaseInactiveUpscalers(upscale_mode);
-  // Motion vectors run while an upscaler is active or the debug view is shown. Setting values load without a change callback, so the switch is applied here.
+  // Motion vectors run only while an upscaler is working. Setting values load without a change callback, so the switch is applied here.
   static bool applied_motion_vectors = false;
-  const bool wanted_motion_vectors = upscale_mode != 0 || mv_view != 0.f || shader_injection.custom_motion_blur_active != 0.f;
+  const bool wanted_motion_vectors = upscale_mode != 0 || shader_injection.custom_motion_blur_active != 0.f;
   if (std::exchange(applied_motion_vectors, wanted_motion_vectors) != wanted_motion_vectors) {
     deadrising_mv::SetEnabled(wanted_motion_vectors);
   }
@@ -1228,6 +1010,7 @@ void OnPresent(reshade::api::command_queue* queue,
     deadrising_upscale::Configure(wanted_upscale.first, wanted_upscale.second);
   }
   deadrising_upscale::OnPresent();
+  deadrising_exe_patches::SyncAntiAliasing(upscale_mode != 0);
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
                                dynamic_quality == 1.f, lens_flares == 1.f);
@@ -1349,6 +1132,24 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         shader_injection.swap_chain_encoding_color_space = 1.f;
         shader_injection.swap_chain_clamp_color_space = 1.f;  // BT2020 (was setting value 2, parsed as value - 1)
         shader_injection.custom_flip_uv_y = 0.f;
+
+        // Settings removed from the UI: PRISM grading stays at its former defaults.
+        shader_injection.prism_exposure = 0.f;
+        shader_injection.prism_saturation = 1.f;
+        shader_injection.prism_highlight_saturation = 1.f;
+        shader_injection.prism_blowout = 0.f;
+        shader_injection.prism_highlight_intensity = 1.f;
+        shader_injection.prism_highlight_definition = 1.f;
+        shader_injection.prism_contrast = 1.075f;
+        shader_injection.prism_shadow_softness = 1.f;
+        shader_injection.prism_shadow_brightness = 1.f;
+        shader_injection.prism_deep_shadow = 0.f;
+        shader_injection.prism_anchor_in = 0.18f;
+        shader_injection.prism_anchor_out = 0.18f;
+        shader_injection.prism_shoulder = 0.f;
+        shader_injection.prism_compression = 5.f;
+        shader_injection.prism_white_clip = 100.f;
+        shader_injection.prism_contrast_mode = 0.f;
 
         initialized = true;
       }

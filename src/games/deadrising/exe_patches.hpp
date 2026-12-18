@@ -9,9 +9,11 @@
 
 #include <include/reshade.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <utility>
 #include <vector>
 
 // Runtime patches of DeadRising.exe (x64, ImageBase 0x140000000). Sites are RVAs; every write first compares the
@@ -135,6 +137,58 @@ inline void Sync(uint32_t shadow_size, bool full_quality, bool star_ghost) {
       if (*quality != FULL_QUALITY) {
         *quality = FULL_QUALITY;
       }
+    }
+  }
+}
+
+// sRender anti-aliasing fields (RE-UPSCALE-2026-12-16): [+0x8408] is the MSAA sample count used when the scene targets are created, [+0x83F4] a
+// dirty-flag word whose bit 0x80 makes 0x664340 rebuild the scene targets between frames. SetAA (0x665430) is exactly `or [+0x83F4], 0x80; mov [+0x8408], count`.
+constexpr uint32_t MSAA_COUNT_OFFSET = 0x8408;
+constexpr uint32_t DIRTY_FLAGS_OFFSET = 0x83F4;
+constexpr uint32_t DIRTY_REBUILD_TARGETS = 0x80;
+constexpr uint32_t MAX_MSAA_COUNT = 16;
+
+// True from the moment the engine's sample count was forced to 1 until the player's count is restored.
+inline std::atomic<bool> msaa_forced = false;
+
+// While an upscaler works the scene is single-sampled (the upscaler resolves aliasing itself); the player's count returns when it stops. Called every present on
+// the render thread; writes only when the engine's value differs from the wanted one, so the game's saved config is never touched.
+inline void SyncAntiAliasing(bool upscaler_working) {
+  static uint32_t player_count = 1;
+  static bool logged_null = false;
+  auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+  auto* render = *reinterpret_cast<uint8_t* const volatile*>(base + SRENDER_GLOBAL_RVA);
+  if (render == nullptr) {
+    if (!std::exchange(logged_null, true)) {
+      reshade::log::message(reshade::log::level::info, "deadrising: msaa sync skipped: sRender is null");
+    }
+    return;
+  }
+  auto* count = reinterpret_cast<volatile uint32_t*>(render + MSAA_COUNT_OFFSET);
+  auto* flags = reinterpret_cast<volatile LONG*>(render + DIRTY_FLAGS_OFFSET);
+  const uint32_t current = *count;
+  if (current == 0 || current > MAX_MSAA_COUNT) {
+    static bool logged_range = false;
+    if (!std::exchange(logged_range, true)) {
+      reshade::log::message(reshade::log::level::warning, std::format("deadrising: msaa sync skipped: engine sample count {} out of range", current).c_str());
+    }
+    return;
+  }
+  if (upscaler_working) {
+    if (current > 1) {
+      player_count = current;
+      *count = 1;
+      InterlockedOr(flags, static_cast<LONG>(DIRTY_REBUILD_TARGETS));
+      msaa_forced = true;
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: msaa engine sample count {} seen, forced to 1 (scene targets rebuild)", current).c_str());
+    }
+  } else if (msaa_forced.exchange(false)) {
+    if (current == 1 && player_count > 1) {
+      *count = player_count;
+      InterlockedOr(flags, static_cast<LONG>(DIRTY_REBUILD_TARGETS));
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: msaa sample count restored to {} (scene targets rebuild)", player_count).c_str());
+    } else {
+      reshade::log::message(reshade::log::level::info, std::format("deadrising: msaa restore skipped: engine count is {} (player changed it), recorded {}", current, player_count).c_str());
     }
   }
 }

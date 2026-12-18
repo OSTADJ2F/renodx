@@ -82,6 +82,7 @@ struct ShaderInjectData {
   float custom_bloom_rect_y;
   float custom_bloom_rect_width;
   float custom_bloom_rect_height;
+  float custom_fxaa_skip;
   float custom_motion_blur_active;  // 1 while the mod motion blur runs: 0xE9297461 (game motion blur) passes the scene through
 };
 
@@ -119,6 +120,7 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
 #define CUSTOM_GAMMA_MODE                     shader_injection.custom_gamma_mode
 #define CUSTOM_FXAA_MODE                       shader_injection.custom_fxaa_mode
+#define CUSTOM_FXAA_SKIP                       shader_injection.custom_fxaa_skip
 #define CUSTOM_MOTION_BLUR_ACTIVE              shader_injection.custom_motion_blur_active
 #define CUSTOM_SHADOW_QUALITY                  shader_injection.custom_shadow_quality
 #define CUSTOM_ALPHA_COVERAGE                  shader_injection.custom_alpha_coverage
