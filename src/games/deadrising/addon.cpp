@@ -54,6 +54,18 @@ float motion_blur_camera = 0.f;
 float motion_blur_exposure_seconds = 0.5f / 60.f;
 float motion_blur_quality = 2.f;
 
+// Display Output > Output Mode values.
+constexpr float OUTPUT_MODE_AUTO = 0.f;
+constexpr float OUTPUT_MODE_HDR = 2.f;
+float output_mode = OUTPUT_MODE_AUTO;
+// The effective output. Starts HDR (the swapchain is created as HDR10); the first present settles it.
+bool output_hdr = true;
+// Saved HDR choices. The shader values mirror them in HDR and are neutral in SDR (see ApplyOutputMode).
+float tone_map_choice = 5.f;
+float peak_nits = 1000.f;
+float game_nits = 203.f;
+float ui_nits = 203.f;
+
 // Hook of the bloom composite draw (PS 0xF45BE8CF). In FFT mode the scene is convolved here and bound to t4 for the shader;
 // when the chain fails the shader falls back to the game's bloom.
 bool OnBloomCompositeDraw(reshade::api::command_list* cmd_list) {
@@ -339,22 +351,23 @@ settings_ui::Settings settings = {
     SectionHeader(TONE_MAPPING_SECTION, "HDR brightness and how the game's colors are mapped to your display."),
     new settings_ui::Setting{
         .key = "ToneMapType",
-        .binding = &shader_injection.tone_map_type,
+        .binding = &tone_map_choice,
         .value_type = settings_ui::SettingValueType::INTEGER,
         .default_value = 1.f,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = TONE_MAPPING_SECTION,
-        .tooltip = "Vanilla keeps the game's original look. PRISM converts the picture to HDR and uses the brightness settings below.\n"
+        .tooltip = "Vanilla keeps the game's original look. PRISM converts the picture to HDR and uses the brightness settings below. HDR output only.\n"
                    "Default: PRISM",
         .labels = {"Vanilla", "PRISM"},
         .parse = [](float value) {
           return value == 0.f ? 0.f : 5.f;  // PRISM is shader value 5; old saved indices 1-4 map to PRISM
         },
+        .is_enabled = []() { return output_hdr; },
     },
     new settings_ui::Setting{
         .key = "ToneMapPeakNits",
-        .binding = &shader_injection.peak_white_nits,
+        .binding = &peak_nits,
         .default_value = 1000.f,
         .can_reset = true,
         .label = "Peak Brightness",
@@ -363,11 +376,11 @@ settings_ui::Settings settings = {
                    "Default: your display's peak brightness",
         .min = 48.f,
         .max = 4000.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return output_hdr && tone_map_choice != 0.f; },
     },
     new settings_ui::Setting{
         .key = "ToneMapGameNits",
-        .binding = &shader_injection.diffuse_white_nits,
+        .binding = &game_nits,
         .default_value = 203.f,
         .label = "Game Brightness",
         .section = TONE_MAPPING_SECTION,
@@ -375,11 +388,11 @@ settings_ui::Settings settings = {
                    "Default: 203",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return output_hdr && tone_map_choice != 0.f; },
     },
     new settings_ui::Setting{
         .key = "ToneMapUINits",
-        .binding = &shader_injection.graphics_white_nits,
+        .binding = &ui_nits,
         .default_value = 203.f,
         .label = "Interface Brightness",
         .section = TONE_MAPPING_SECTION,
@@ -387,7 +400,7 @@ settings_ui::Settings settings = {
                    "Default: 203",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return output_hdr && tone_map_choice != 0.f; },
     },
     new settings_ui::Setting{
         .key = "GammaMode",
@@ -533,9 +546,10 @@ settings_ui::Settings settings = {
         .can_reset = true,
         .label = "MSAA Resolve",
         .section = IMAGE_QUALITY_SECTION,
-        .tooltip = "Edge smoothing used when the game's anti-aliasing option is set to MSAA. HDR-Aware stops very bright highlights from showing jagged edges.\n"
+        .tooltip = "Edge smoothing used when the game's anti-aliasing option is set to MSAA. HDR-Aware stops very bright highlights from showing jagged edges. HDR output only: SDR always uses the game's resolve.\n"
                    "Default: HDR-Aware",
         .labels = {"Game", "HDR-Aware"},
+        .is_enabled = []() { return output_hdr; },
     },
     new settings_ui::Setting{
         .key = "AlphaToCoverage",
@@ -626,7 +640,20 @@ settings_ui::Settings settings = {
     },
 
     // Display Output
-    SectionHeader(DISPLAY_OUTPUT_SECTION, "Color space of the picture sent to your display."),
+    SectionHeader(DISPLAY_OUTPUT_SECTION, "SDR or HDR output and the color space of the picture sent to your display."),
+    new settings_ui::Setting{
+        .key = "OutputMode",
+        .binding = &output_mode,
+        .value_type = settings_ui::SettingValueType::INTEGER,
+        .default_value = OUTPUT_MODE_AUTO,
+        .can_reset = true,
+        .label = "Output Mode",
+        .section = DISPLAY_OUTPUT_SECTION,
+        .tooltip = "Auto uses HDR when Windows reports an HDR display and SDR otherwise. SDR gives the game's original image: the HDR tone mapping, brightness settings "
+                   "and HDR-specific fixes are off. Changes apply immediately.\n"
+                   "Default: Auto",
+        .labels = {"Auto", "SDR", "HDR"},
+    },
     new settings_ui::Setting{
         .key = "SwapChainCustomColorSpace",
         .binding = &shader_injection.swap_chain_custom_color_space,
@@ -720,6 +747,7 @@ settings_ui::Settings settings = {
 };
 
 void OnPresetOff() {
+  renodx::utils::settings::UpdateSetting("OutputMode", OUTPUT_MODE_AUTO);
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
@@ -825,7 +853,7 @@ bool OnResolveTextureRegion(reshade::api::command_list* cmd_list,
                               .c_str());
   }
 
-  if (msaa_resolve != 1.f) return false;
+  if (msaa_resolve != 1.f || !output_hdr) return false;
   if (source_box != nullptr || source_subresource != 0u || dest_subresource != 0u) return false;
   if (dest_x != 0u || dest_y != 0u || dest_z != 0u) return false;
   if (source_desc.type != reshade::api::resource_type::texture_2d || dest_desc.type != reshade::api::resource_type::texture_2d) return false;
@@ -977,6 +1005,43 @@ void OnDestroyDevice(reshade::api::device* device) {
 
 bool fired_peak_detection = false;
 
+// Applies the effective output (Auto/SDR/HDR) every present: injected values, swapchain color space and the effective tone mapper.
+// SDR: sRGB swapchain (still RGB10A2, so switching stays live), 2.2 encode that undoes the 2.2 decode, 709 clamp, no tone mapper, unit nits.
+// The display check runs on every present at first and then every 30th (DXGI queries); Windows can switch HDR at any time.
+void ApplyOutputMode(reshade::api::swapchain* swapchain) {
+  static uint32_t present_count = 0;
+  static bool display_hdr = false;
+  if (present_count < 300 || present_count % 30 == 0) {
+    display_hdr = renodx::utils::swapchain::GetPeakNits(swapchain).has_value();
+  }
+  present_count++;
+
+  const bool wanted_hdr = output_mode == OUTPUT_MODE_HDR || (output_mode == OUTPUT_MODE_AUTO && display_hdr);
+  static bool logged_mode = false;
+  if (std::exchange(output_hdr, wanted_hdr) != wanted_hdr || !std::exchange(logged_mode, true)) {
+    reshade::log::message(reshade::log::level::info,
+                          std::format("deadrising: output {} (mode {}, display HDR {})", wanted_hdr ? "HDR" : "SDR", output_mode, display_hdr).c_str());
+  }
+
+  shader_injection.tone_map_type = wanted_hdr ? tone_map_choice : 0.f;
+  shader_injection.peak_white_nits = wanted_hdr ? peak_nits : 1.f;
+  shader_injection.diffuse_white_nits = wanted_hdr ? game_nits : 1.f;
+  shader_injection.graphics_white_nits = wanted_hdr ? ui_nits : 1.f;
+  shader_injection.swap_chain_encoding = wanted_hdr ? 4.f : 2.f;  // PQ or gamma 2.2
+  shader_injection.swap_chain_encoding_color_space = wanted_hdr ? 1.f : 0.f;  // BT.2020 or BT.709
+  shader_injection.swap_chain_clamp_color_space = wanted_hdr ? 1.f : 0.f;
+
+  const auto wanted_color_space = wanted_hdr ? reshade::api::color_space::hdr10_st2084 : reshade::api::color_space::srgb_nonlinear;
+  renodx::mods::swapchain::target_color_space = wanted_color_space;  // later resizes and swapchain inits use it too
+  auto* data = renodx::utils::data::Get<renodx::mods::swapchain::DeviceData>(swapchain->get_device());
+  if (data == nullptr || !data->upgraded_swapchains.contains(swapchain)) return;
+  static reshade::api::swapchain* applied_swapchain = nullptr;
+  static reshade::api::color_space applied_color_space = reshade::api::color_space::unknown;
+  if (std::exchange(applied_swapchain, swapchain) != swapchain || std::exchange(applied_color_space, wanted_color_space) != wanted_color_space) {
+    renodx::utils::swapchain::ChangeColorSpace(swapchain, wanted_color_space);
+  }
+}
+
 void OnPresent(reshade::api::command_queue* queue,
                reshade::api::swapchain* swapchain,
                const reshade::api::rect* source_rect,
@@ -985,6 +1050,7 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dirty_rects) {
   deadrising_mv::NoteBackBuffer(swapchain);
   deadrising_mv::OnPresent();
+  ApplyOutputMode(swapchain);
   // The upscaler settings also load without a change callback; only the effective mode and ratio matter. An upscaler counts only while it is
   // available (DLSS and FSR 2.2.1 are probed once here), so one that cannot run acts as Off: no scaling, jitter or motion vectors.
   deadrising_upscale::ProbeDlss(swapchain->get_device());
