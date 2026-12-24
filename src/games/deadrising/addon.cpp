@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -1007,31 +1009,73 @@ bool fired_peak_detection = false;
 
 // Applies the effective output (Auto/SDR/HDR) every present: injected values, swapchain color space and the effective tone mapper.
 // SDR: sRGB swapchain (still RGB10A2, so switching stays live), 2.2 encode that undoes the 2.2 decode, 709 clamp, no tone mapper, unit nits.
-// The display check runs on every present at first and then every 30th (DXGI queries); Windows can switch HDR at any time.
+// Queries DXGI directly (avoiding GetPeakNits's per-call SDR debug log) at most once per second while Auto or peak detection needs it.
 void ApplyOutputMode(reshade::api::swapchain* swapchain) {
-  static uint32_t present_count = 0;
   static bool display_hdr = false;
-  if (present_count < 300 || present_count % 30 == 0) {
-    display_hdr = renodx::utils::swapchain::GetPeakNits(swapchain).has_value();
+  static std::optional<float> display_peak_nits = std::nullopt;
+  static bool queried_once = false;
+  static auto last_display_check = std::chrono::steady_clock::time_point{};
+  static reshade::api::swapchain* checked_swapchain = nullptr;
+
+  const bool need_display_check = (output_mode == OUTPUT_MODE_AUTO)
+                                  || (output_mode == OUTPUT_MODE_HDR && !fired_peak_detection);
+  const auto now = std::chrono::steady_clock::now();
+  if (need_display_check
+      && (!queried_once || checked_swapchain != swapchain || (now - last_display_check) >= std::chrono::seconds(1))) {
+    queried_once = true;
+    checked_swapchain = swapchain;
+    last_display_check = now;
+
+    display_hdr = false;
+    display_peak_nits = std::nullopt;
+    if (renodx::utils::swapchain::IsDXGI(swapchain)) {
+      if (const auto output_desc = renodx::utils::swapchain::GetDirectXOutputDesc1(swapchain); output_desc.has_value()) {
+        if (output_desc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            || output_desc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+          display_hdr = true;
+          display_peak_nits = output_desc->MaxLuminance;
+        }
+      }
+    }
   }
-  present_count++;
 
   const bool wanted_hdr = output_mode == OUTPUT_MODE_HDR || (output_mode == OUTPUT_MODE_AUTO && display_hdr);
   static bool logged_mode = false;
   if (std::exchange(output_hdr, wanted_hdr) != wanted_hdr || !std::exchange(logged_mode, true)) {
     reshade::log::message(reshade::log::level::info,
-                          std::format("deadrising: output {} (mode {}, display HDR {})", wanted_hdr ? "HDR" : "SDR", output_mode, display_hdr).c_str());
+                          std::format("deadrising: output {} (mode {}, display HDR {})", (wanted_hdr ? "HDR" : "SDR"), output_mode, display_hdr).c_str());
   }
 
-  shader_injection.tone_map_type = wanted_hdr ? tone_map_choice : 0.f;
-  shader_injection.peak_white_nits = wanted_hdr ? peak_nits : 1.f;
-  shader_injection.diffuse_white_nits = wanted_hdr ? game_nits : 1.f;
-  shader_injection.graphics_white_nits = wanted_hdr ? ui_nits : 1.f;
-  shader_injection.swap_chain_encoding = wanted_hdr ? 4.f : 2.f;  // PQ or gamma 2.2
-  shader_injection.swap_chain_encoding_color_space = wanted_hdr ? 1.f : 0.f;  // BT.2020 or BT.709
-  shader_injection.swap_chain_clamp_color_space = wanted_hdr ? 1.f : 0.f;
+  if (!fired_peak_detection) {
+    if (display_peak_nits.has_value()) {
+      fired_peak_detection = true;
+      reshade::log::message(reshade::log::level::info,
+                            std::format("deadrising: display peak {} nits", display_peak_nits.value()).c_str());
+      if (auto* setting = renodx::utils::settings::FindSetting("ToneMapPeakNits"); setting != nullptr) {
+        const bool at_old_default = setting->GetValue() == setting->default_value;
+        setting->default_value = display_peak_nits.value();
+        if (at_old_default) {
+          renodx::utils::settings::UpdateSetting("ToneMapPeakNits", display_peak_nits.value());
+        }
+      }
+    } else if (wanted_hdr) {
+      static bool logged_unavailable = false;
+      if (!logged_unavailable) {
+        logged_unavailable = true;
+        reshade::log::message(reshade::log::level::info, "deadrising: display peak unavailable yet, retrying");
+      }
+    }
+  }
 
-  const auto wanted_color_space = wanted_hdr ? reshade::api::color_space::hdr10_st2084 : reshade::api::color_space::srgb_nonlinear;
+  shader_injection.tone_map_type = (wanted_hdr ? tone_map_choice : 0.f);
+  shader_injection.peak_white_nits = (wanted_hdr ? peak_nits : 1.f);
+  shader_injection.diffuse_white_nits = (wanted_hdr ? game_nits : 1.f);
+  shader_injection.graphics_white_nits = (wanted_hdr ? ui_nits : 1.f);
+  shader_injection.swap_chain_encoding = (wanted_hdr ? 4.f : 2.f);  // PQ or gamma 2.2
+  shader_injection.swap_chain_encoding_color_space = (wanted_hdr ? 1.f : 0.f);  // BT.2020 or BT.709
+  shader_injection.swap_chain_clamp_color_space = (wanted_hdr ? 1.f : 0.f);
+
+  const auto wanted_color_space = (wanted_hdr ? reshade::api::color_space::hdr10_st2084 : reshade::api::color_space::srgb_nonlinear);
   renodx::mods::swapchain::target_color_space = wanted_color_space;  // later resizes and swapchain inits use it too
   auto* data = renodx::utils::data::Get<renodx::mods::swapchain::DeviceData>(swapchain->get_device());
   if (data == nullptr || !data->upgraded_swapchains.contains(swapchain)) return;
@@ -1080,29 +1124,6 @@ void OnPresent(reshade::api::command_queue* queue,
   constexpr std::array<uint32_t, 3> shadow_sizes = {0, 4096, 8192};
   deadrising_exe_patches::Sync(shadow_sizes[std::clamp(static_cast<size_t>(shadow_resolution), size_t{0}, shadow_sizes.size() - 1)],
                                dynamic_quality == 1.f, lens_flares == 1.f);
-
-  if (!fired_peak_detection) {
-    // Retried every present: the first swapchain can be created before DXGI reports the HDR output.
-    const auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-    if (!peak.has_value()) {
-      static bool logged_unavailable = false;
-      if (!logged_unavailable) {
-        logged_unavailable = true;
-        reshade::log::message(reshade::log::level::info, "deadrising: display peak unavailable yet, retrying");
-      }
-    } else {
-      fired_peak_detection = true;
-      reshade::log::message(reshade::log::level::info, std::format("deadrising: display peak {} nits", peak.value()).c_str());
-      auto* setting = renodx::utils::settings::FindSetting("ToneMapPeakNits");
-      if (setting != nullptr) {
-        const bool at_old_default = setting->GetValue() == setting->default_value;
-        setting->default_value = peak.value();
-        if (at_old_default) {
-          renodx::utils::settings::UpdateSetting("ToneMapPeakNits", peak.value());
-        }
-      }
-    }
-  }
 }
 
 bool initialized = false;
