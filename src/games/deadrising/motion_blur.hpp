@@ -45,8 +45,8 @@ namespace internal {
 
 constexpr float MAX_RADIUS_FRACTION = 0.04f;
 constexpr float SOFT_DEPTH_EXTENT = 0.02f;
-constexpr auto VELOCITY_FORMAT = reshade::api::format::r16g16_float;
-constexpr auto DEPTH_FORMAT = reshade::api::format::r32_float;
+constexpr auto VELOCITY_DEPTH_FORMAT = reshade::api::format::r16g16b16a16_float;
+constexpr auto TILE_FORMAT = reshade::api::format::r16g16b16a16_float;
 constexpr size_t CONSTANT_COUNT = 48;
 constexpr double MIN_FRAME_SECONDS = 1.0 / 1000.0;
 constexpr double MAX_FRAME_SECONDS = 1.0 / 10.0;
@@ -69,8 +69,7 @@ struct BlurState {
   uint32_t height;
   uint32_t tile_radius;
   reshade::api::format scene_format;
-  Texture velocity;
-  Texture depth;
+  Texture velocity_depth;
   Texture tile_horizontal;
   Texture tile_vertical;
   Texture neighbor_max;
@@ -146,7 +145,7 @@ inline bool CreateTexture(reshade::api::device* device, uint32_t width, uint32_t
 
 inline void DestroyState(reshade::api::device* device) {
   for (auto& pass : state.passes) pass.DestroyAll(device);
-  for (Texture* texture : {&state.velocity, &state.depth, &state.tile_horizontal, &state.tile_vertical, &state.neighbor_max, &state.output}) {
+  for (Texture* texture : {&state.velocity_depth, &state.tile_horizontal, &state.tile_vertical, &state.neighbor_max, &state.output}) {
     DestroyTexture(device, texture);
   }
   state = {};
@@ -177,7 +176,7 @@ inline void OnSceneCopyDraw(reshade::api::command_list* cmd_list, const Params& 
   using namespace internal;
   using deadrising_mv::internal::render;
   if (!std::exchange(state.hook_logged, true)) Log(reshade::log::level::info, std::format("hook 0xEF8F5A21 seen (enabled {})", params.enabled));
-  if (!params.enabled || !deadrising_mv::internal::OnRenderThread() || state.attempt_frame == render.frame) return;
+  if (!params.enabled || (params.object <= 0.f && params.camera <= 0.f) || !deadrising_mv::internal::OnRenderThread() || state.attempt_frame == render.frame) return;
   state.attempt_frame = render.frame;
   if (!deadrising_mv::internal::capture_active.load(std::memory_order_relaxed)) {
     LogSkip(SkipReason::kNoMv);
@@ -259,11 +258,10 @@ inline void OnSceneCopyDraw(reshade::api::command_list* cmd_list, const Params& 
     state.tile_radius = tile_radius;
     state.scene_format = scene_desc.texture.format;
     const reshade::api::format scene_view_format = deadrising_upscale::internal::ViewFormat(scene_desc.texture.format);
-    const bool created = CreateTexture(device, width, height, VELOCITY_FORMAT, VELOCITY_FORMAT, reshade::api::resource_usage{}, &state.velocity)
-                         && CreateTexture(device, width, height, DEPTH_FORMAT, DEPTH_FORMAT, reshade::api::resource_usage{}, &state.depth)
-                         && CreateTexture(device, tile_width, height, VELOCITY_FORMAT, VELOCITY_FORMAT, reshade::api::resource_usage{}, &state.tile_horizontal)
-                         && CreateTexture(device, tile_width, tile_height, VELOCITY_FORMAT, VELOCITY_FORMAT, reshade::api::resource_usage{}, &state.tile_vertical)
-                         && CreateTexture(device, tile_width, tile_height, VELOCITY_FORMAT, VELOCITY_FORMAT, reshade::api::resource_usage{}, &state.neighbor_max)
+    const bool created = CreateTexture(device, width, height, VELOCITY_DEPTH_FORMAT, VELOCITY_DEPTH_FORMAT, reshade::api::resource_usage{}, &state.velocity_depth)
+                         && CreateTexture(device, tile_width, height, TILE_FORMAT, TILE_FORMAT, reshade::api::resource_usage{}, &state.tile_horizontal)
+                         && CreateTexture(device, tile_width, tile_height, TILE_FORMAT, TILE_FORMAT, reshade::api::resource_usage{}, &state.tile_vertical)
+                         && CreateTexture(device, tile_width, tile_height, TILE_FORMAT, TILE_FORMAT, reshade::api::resource_usage{}, &state.neighbor_max)
                          && CreateTexture(device, width, height, scene_desc.texture.format, scene_view_format, reshade::api::resource_usage::copy_source, &state.output);
     if (!created) {
       DestroyState(device);
@@ -297,11 +295,11 @@ inline void OnSceneCopyDraw(reshade::api::command_list* cmd_list, const Params& 
       pass->auto_generate_render_target_formats = false;
       pass->push_constants[{.slot = 0u, .space = 0u}] = std::span<const float>(state.constants);
     };
-    set_up(&state.passes[kPrep], {motion_srv, depth_srv}, {state.velocity.rtv, state.depth.rtv}, {VELOCITY_FORMAT, DEPTH_FORMAT}, __mb_prep);
-    set_up(&state.passes[kTileMaxH], {state.velocity.srv}, {state.tile_horizontal.rtv}, {VELOCITY_FORMAT}, __mb_tilemax_h);
-    set_up(&state.passes[kTileMaxV], {state.tile_horizontal.srv}, {state.tile_vertical.rtv}, {VELOCITY_FORMAT}, __mb_tilemax_v);
-    set_up(&state.passes[kNeighborMax], {state.tile_vertical.srv}, {state.neighbor_max.rtv}, {VELOCITY_FORMAT}, __mb_neighbormax);
-    set_up(&state.passes[kReconstruct], {scene_srv, state.velocity.srv, state.depth.srv, state.neighbor_max.srv}, {state.output.rtv},
+    set_up(&state.passes[kPrep], {motion_srv, depth_srv}, {state.velocity_depth.rtv}, {VELOCITY_DEPTH_FORMAT}, __mb_prep);
+    set_up(&state.passes[kTileMaxH], {state.velocity_depth.srv}, {state.tile_horizontal.rtv}, {TILE_FORMAT}, __mb_tilemax_h);
+    set_up(&state.passes[kTileMaxV], {state.tile_horizontal.srv}, {state.tile_vertical.rtv}, {TILE_FORMAT}, __mb_tilemax_v);
+    set_up(&state.passes[kNeighborMax], {state.tile_vertical.srv}, {state.neighbor_max.rtv}, {TILE_FORMAT}, __mb_neighbormax);
+    set_up(&state.passes[kReconstruct], {scene_srv, state.velocity_depth.srv, state.neighbor_max.srv}, {state.output.rtv},
            {deadrising_upscale::internal::ViewFormat(scene_desc.texture.format)}, __mb_reconstruct);
     state.built_scene = scene_srv.handle;
     state.built_motion = motion_srv.handle;
